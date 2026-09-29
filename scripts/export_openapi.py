@@ -9,4 +9,4 @@ from bot import jobs_openapi  # noqa: E402
 
 if __name__ == "__main__":
     output = ROOT / "frontend" / "openapi.json"
-    output.write_text(json.dumps(jobs_openapi(), ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    output.write_text(json.dumps(jobs_openapi(), ensure_ascii=False, indent=2) + "\n", encoding="utf-8", newline="\n")
