@@ -121,7 +121,7 @@ class TestItIsActuallyWiredIn(unittest.TestCase):
         Checked by naming the paths rather than counting the calls: a count
         breaks the moment a third, perfectly correct one appears.
         """
-        src = read("bot.py")
+        src = read("sdp/telegram_handlers.py")
         for handler in ("async def on_cookies_document", "async def on_cookies_text"):
             block = src[src.index(handler):]
             block = block[:block.index("store_cookies(")]
@@ -130,7 +130,7 @@ class TestItIsActuallyWiredIn(unittest.TestCase):
 
     def test_nothing_is_stored_unfiltered(self):
         """store_cookies must receive text that is already sanitised."""
-        src = read("bot.py")
+        src = read("sdp/telegram_handlers.py")
         for handler in ("async def on_cookies_document", "async def on_cookies_text"):
             block = src[src.index(handler):]
             block = block[:block.index("store_cookies(")]
@@ -140,7 +140,7 @@ class TestItIsActuallyWiredIn(unittest.TestCase):
 
     def test_the_reason_is_written_down(self):
         """The key list looks arbitrary — without a reason someone will "clean" it."""
-        src = read("bot.py")
+        src = read("sdp/cookie_format.py")
         preamble = src[:src.index("_VOLATILE_COOKIES = ")][-1500:]
         self.assertIn("403", preamble, "does not say why these keys are harmful")
 

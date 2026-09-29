@@ -142,20 +142,20 @@ class TestCobaltSession(unittest.TestCase):
 class TestCobaltResponses(unittest.TestCase):
     def test_local_processing_is_asked_to_stay_off(self):
         """We have no code to merge separate streams ourselves."""
-        src = read("bot.py")
+        src = read("sdp/downloaders.py")
         block = src[src.index("async def cobalt_request"):]
         block = block[:block.index("async def download_file")]
         self.assertIn('"localProcessing": "disabled"', block)
 
     def test_it_is_still_handled_if_it_arrives(self):
         """An instance can force it regardless of what we ask for."""
-        src = read("bot.py")
+        src = read("sdp/downloaders.py")
         self.assertIn('elif status == "local-processing":', src)
         self.assertIn("FORCE_LOCAL_PROCESSING", src,
                       "the log should name the setting to change")
 
     def test_unknown_statuses_are_not_swallowed(self):
-        src = read("bot.py")
+        src = read("sdp/downloaders.py")
         self.assertIn("Cobalt unsupported status=%s", src)
 
 
@@ -182,12 +182,12 @@ class TestDiskFullStopsTheLadder(unittest.TestCase):
         self.assertNotEqual(BOT.classify_failure("ERROR: Video unavailable"), "no_space")
 
     def test_the_ladder_stops_instead_of_stepping_down(self):
-        src = read("bot.py")
+        src = read("sdp/downloaders.py")
         block = src[src.index("async def try_ytdlp_send"):]
         block = block[:block.index("async def try_ytdlp_audio")]
-        self.assertIn('_FAIL_REASON.get() == "no_space"', block)
-        stop = block.index('_FAIL_REASON.get() == "no_space"')
-        step = block.index("break  # download failed at this height")
+        self.assertIn('get__FAIL_REASON().get() == "no_space"', block)
+        stop = block.index('get__FAIL_REASON().get() == "no_space"')
+        step = block.index("break", stop)
         self.assertLess(stop, step, "it steps down before noticing the disk is full")
 
     def test_the_user_is_told(self):
@@ -323,19 +323,17 @@ class TestOneDownloadPerLink(unittest.IsolatedAsyncioTestCase):
 
     def test_the_cache_is_rechecked_after_waiting(self):
         """Otherwise the waiter downloads exactly what it just waited for."""
-        src = read("bot.py")
+        src = read("sdp/downloaders.py")
         block = src[src.index("async def _video_with_cache"):]
-        block = block[:block.index("\n\n\n")]
-        after_lock = block[block.index("async with _inflight_lock("):]
+        after_lock = block[block.index("async with self.deps._inflight_lock("):]
         self.assertIn("from_cache()", after_lock)
 
     def test_without_a_cache_nobody_waits(self):
         """With nothing to share, waiting only delays a download it still does."""
-        src = read("bot.py")
+        src = read("sdp/downloaders.py")
         block = src[src.index("async def _video_with_cache"):]
-        block = block[:block.index("\n\n\n")]
-        self.assertLess(block.index("if not cache_enabled():"),
-                        block.index("async with _inflight_lock("))
+        self.assertLess(block.index("if not self.deps.cache_enabled():"),
+                        block.index("async with self.deps._inflight_lock("))
 
 
 if __name__ == "__main__":

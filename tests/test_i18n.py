@@ -7,10 +7,10 @@ from helper import BOT, read
 
 
 def app_dicts():
-    """The uk/en dictionaries out of index.html."""
-    html = read("index.html")
-    uk = re.search(r"\n      uk:\s*\{(.*?)\n      \},", html, re.S)
-    en = re.search(r"\n      en:\s*\{(.*?)\n      \}", html, re.S)
+    """The dictionaries moved with the React source, not the HTML launcher."""
+    html = read("frontend/i18n.ts")
+    uk = re.search(r"\n\s+uk:\s*\{(.*?)\n\s+\},", html, re.S)
+    en = re.search(r"\n\s+en:\s*\{(.*?)\n\s+\}", html, re.S)
     assert uk and en, "could not find the I.uk / I.en dictionaries in index.html"
     key = r"(?:^|,)\s*([a-z_][a-z0-9_]*)\s*:"
     return (set(re.findall(key, uk.group(1), re.M)),
@@ -63,7 +63,8 @@ class TestMiniApp(unittest.TestCase):
         self.assertFalse(en - uk, "missing in Ukrainian: %s" % sorted(en - uk))
 
     def test_every_used_key_is_translated(self):
-        html = read("index.html")
+        html = "\n".join(read("frontend/" + name) for name in (
+            "Home.tsx", "Jobs.tsx", "Settings.tsx", "main.tsx"))
         uk, _ = app_dicts()
         used = set()
         for pat in (r'data-i18n="(\w+)"', r'data-i18n-ph="(\w+)"', r'data-i18n-aria="(\w+)"', r'data-i18n-supporting="(\w+)"',
@@ -78,7 +79,7 @@ class TestMiniApp(unittest.TestCase):
         bad = []
         for tag in re.finditer(r"<(\w+)([^>]*)>([^<]{2,})", html):
             name, attrs, text = tag.groups()
-            if name == "option" or (name == "span" and 'slot="headline"' in attrs and text.strip() in ("Українська", "English")):
+            if name in ("option", "noscript") or (name == "span" and 'slot="headline"' in attrs and text.strip() in ("Українська", "English")):
                 continue                      # language names stay as they are
             if cyr.search(text) and "data-i18n" not in attrs:
                 bad.append(text.strip()[:50])

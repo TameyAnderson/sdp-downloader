@@ -47,7 +47,8 @@ def test_cookie_age_survives_redeploy_and_duplicate_upload(bot, monkeypatch):
     monkeypatch.setattr(bot.time, "time", lambda: 1800000000)
     restarted.store_cookies(COOKIE.replace("\n", "\r\n"))
     assert restarted.cookies_status()["updated"] == 1700000000
-    assert restarted.cookies_status()["expires"] == 2000000000
+    assert restarted.cookies_status()["expires"] == 1700000000 + 90 * 86400
+    assert restarted.cookies_status()["file_expires"] == 2000000000
     restarted.db_conn().close()
 
 
@@ -55,6 +56,175 @@ def test_legacy_cookie_date_is_unknown(bot):
     Path(bot.COOKIES_FILE).write_text(COOKIE, encoding="utf-8")
     assert bot.cookies_status()["updated"] is None
     assert bot.cookies_status()["authentication"] == "unverified"
+    assert bot.cookies_status()["days"] is None
+
+
+def test_cookie_refresh_policy_uses_persisted_age(bot, monkeypatch):
+    now = 1700000000
+    monkeypatch.setattr(bot.time, "time", lambda: now)
+    bot.store_cookies(COOKIE)
+    assert bot.cookies_status()["days"] == 90
+    now += 30 * 86400
+    assert bot.cookies_status()["days"] == 60
+    bot.store_cookies(COOKIE)
+    assert bot.cookies_status()["days"] == 60
+    now += 60 * 86400
+    assert bot.cookies_status()["days"] == 0
+    assert bot.cookies_status()["state"] == "expired"
+
+
+def test_cookie_earlier_file_expiry_wins(bot, monkeypatch):
+    now = 1700000000
+    monkeypatch.setattr(bot.time, "time", lambda: now)
+    bot.store_cookies(COOKIE.replace("2000000000", str(now + 7 * 86400)))
+    status = bot.cookies_status()
+    assert status["days"] == 7
+    assert status["services"]["instagram"]["expires"] == now + 7 * 86400
+
+
+@pytest.mark.asyncio
+async def test_restore_refuses_active_jobs(bot):
+    bot._new_job(message(), "youtube", "video")
+    bot.fetch_telegram_file = AsyncMock(return_value=b"backup")
+    bot.restore_backup = lambda raw: pytest.fail("restore must not run with active jobs")
+    msg = message()
+    await bot.handle_restore(msg, None, SimpleNamespace(file_size=10))
+    msg.reply.assert_awaited_once()
+    assert bot._restoring is False
+
+
+@pytest.mark.asyncio
+async def test_maintenance_rejects_new_chat_jobs(bot):
+    bot._restoring = True
+    status, _ = await bot.process_url(None, message(), "https://youtu.be/test", True, False)
+    assert status == "fail"
+    assert not bot._progress
+
+
+@pytest.mark.asyncio
+async def test_failed_restore_reopens_admission(bot):
+    bot.fetch_telegram_file = AsyncMock(return_value=b"invalid backup")
+    def fail_restore(raw):
+        assert bot._restoring is True
+        return False, "invalid backup"
+    bot.restore_backup = fail_restore
+    await bot.handle_restore(message(), None, SimpleNamespace(file_size=10))
+    assert bot._restoring is False
+
+
+@pytest.mark.asyncio
+async def test_fair_queue_round_robins_and_cleans_cancelled_waiters(bot):
+    bot.tunable = lambda key: 1
+    gate = bot.FairJobQueue()
+    order = []
+    release = asyncio.Event()
+    async def work(uid, name):
+        async with gate.slot(uid):
+            order.append(name)
+            if name == "a1":
+                await release.wait()
+    first = asyncio.create_task(work(1, "a1"))
+    await asyncio.sleep(0)
+    second = asyncio.create_task(work(1, "a2"))
+    other = asyncio.create_task(work(2, "b1"))
+    cancelled = asyncio.create_task(work(3, "c1"))
+    await asyncio.sleep(0)
+    cancelled.cancel()
+    await asyncio.gather(cancelled, return_exceptions=True)
+    release.set()
+    await asyncio.gather(first, second, other)
+    assert order == ["a1", "b1", "a2"]
+    assert not gate.waiting and not gate.running
+
+
+@pytest.mark.asyncio
+async def test_recovery_resumes_queued_not_sending_and_rechecks_access(bot):
+    jobs = []
+    for stage in ("queued", "sending"):
+        job = bot._new_job(message(), "youtube", "video")
+        job.update(url="https://youtu.be/test", status=stage)
+        await bot.save_job(job)
+        jobs.append(job)
+    bot._progress.clear()
+    await bot.recover_jobs()
+    bot.resolve_access = lambda *args: "extended"
+    bot.process_url = AsyncMock()
+    await bot.resume_queued_jobs(None)
+    await asyncio.sleep(0)
+    assert bot.process_url.await_count == 1
+    assert jobs[0]["id"] in bot._progress
+    assert jobs[1]["id"] not in bot._progress
+
+
+@pytest.mark.asyncio
+async def test_partial_album_retains_only_remaining_items(bot):
+    media = []
+    for index in range(11):
+        path = Path(bot.WORK_DIR) / f"photo{index}"
+        path.write_bytes(f"photo{index}".encode())
+        media.append(bot.InputMediaPhoto(media=bot.FSInputFile(path)))
+    job = bot._new_job(message(), "instagram", "video")
+    bot._JOB.set(job)
+    msg = message()
+    msg.reply_media_group = AsyncMock()
+    msg.reply_photo = AsyncMock(side_effect=TimeoutError())
+    with pytest.raises(TimeoutError):
+        await bot.send_album_files(msg, media)
+    assert job["album_sent_count"] == 10
+    assert job["delivery_uncertain"] is True
+    msg.reply_photo = AsyncMock()
+    assert await bot.send_retained(msg, job["retained"]) == "sent"
+    msg.reply_media_group.assert_awaited_once()
+    msg.reply_photo.assert_awaited_once()
+
+
+def test_retained_album_rejects_traversal(bot):
+    import zipfile
+    root = Path(bot.WORK_DIR)
+    archive = root / "unsafe.zip"
+    with zipfile.ZipFile(archive, "w") as output:
+        output.writestr("../escape.photo", b"bad")
+    with pytest.raises(ValueError):
+        bot.read_retained_album(archive, root)
+
+
+@pytest.mark.parametrize("status,data,expected", [
+    (200, {"data": {"user": {"username": "test"}}}, "valid"),
+    (200, {"data": {"user": None}}, "invalid"),
+    (403, {"message": "challenge_required"}, "challenge_required"),
+    (401, {"message": "blocked"}, "unknown"),
+    (429, {}, "rate_limited"),
+    (200, {}, "unknown"),
+])
+def test_cookie_health_does_not_confuse_blocks_with_revocation(bot, status, data, expected):
+    assert bot.classify_instagram_session(status, data) == expected
+
+
+@pytest.mark.asyncio
+async def test_cookie_health_filters_domains_and_caches_result(bot, monkeypatch):
+    bot.store_cookies(COOKIE + ".youtube.com\tTRUE\t/\tTRUE\t2000000000\tSID\tother-secret\n")
+    calls = []
+    class Response:
+        status = 200
+        content = SimpleNamespace(read=AsyncMock(return_value=b'{"data":{"user":{"username":"test"}}}'))
+        async def __aenter__(self):
+            return self
+        async def __aexit__(self, *args):
+            return False
+    class Session(Response):
+        def __init__(self, **kwargs):
+            pass
+        def get(self, url, **kwargs):
+            calls.append((url, kwargs))
+            return Response()
+    monkeypatch.setattr(bot.aiohttp, "ClientSession", Session)
+    first = await bot.check_cookie_authentication()
+    assert first["authentication"] == "valid"
+    assert await bot.check_cookie_authentication() == first
+    assert len(calls) == 1
+    assert calls[0][1]["allow_redirects"] is False
+    assert calls[0][1]["cookies"] == {"sessionid": "test"}
+    assert "username" not in str(first)
 
 
 def test_invalid_cookie_upload_preserves_working_file(bot):

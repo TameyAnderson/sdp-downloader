@@ -94,7 +94,7 @@ class TestMigrations(unittest.TestCase):
 
     def test_no_blind_alter_table_is_left(self):
         """A swallowed ALTER hid a locked database behind a normal-looking start."""
-        src = read("bot.py")
+        src = read("sdp/migrations.py")
         block = src[src.index("def _mig_1_base"):src.index("MIGRATIONS = (")]
         self.assertIn("PRAGMA table_info(events)", block,
                       "it should ask what exists instead of trying blindly")
@@ -235,7 +235,7 @@ class TestRestore(unittest.TestCase):
         The cookies branch returns silently for anything that is not a .txt,
         so a database arriving after it would simply vanish.
         """
-        src = read("bot.py")
+        src = read("sdp/telegram_handlers.py")
         block = src[src.index("async def on_cookies_document"):]
         block = block[:block.index("COOKIES_MAX_BYTES")]
         self.assertIn('name.endswith(".db")', block)

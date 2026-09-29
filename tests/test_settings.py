@@ -145,7 +145,7 @@ class TestTikTokGoesThroughTheApi(unittest.TestCase):
         one breaks the test. What matters is that none of them is called with
         a single argument.
         """
-        src = read("bot.py")
+        src = read("sdp/downloaders.py")
         bare = []
         for line in src.splitlines():
             stripped = line.lstrip()

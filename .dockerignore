@@ -1,4 +1,5 @@
 .git
+backups
 .venv
 .venv312
 .hypothesis

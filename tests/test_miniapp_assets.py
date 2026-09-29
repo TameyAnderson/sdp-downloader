@@ -61,7 +61,7 @@ class TestMiniAppBuild(unittest.TestCase):
         self.assertIn("RUN npm ci", dockerfile)
         self.assertIn("RUN npm run build", dockerfile)
         self.assertIn("COPY --from=miniapp /build/static ./static", dockerfile)
-        self.assertIn('localPreview ? "./static/material.js" : "/assets/material.js"', read("index.html"))
+        self.assertRegex(read("index.html"), r'localPreview\s*\?\s*"\./static/material.js"\s*:\s*"/assets/material.js"')
 
 
 if __name__ == "__main__":

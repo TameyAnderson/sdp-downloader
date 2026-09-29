@@ -21,6 +21,7 @@ import contextvars
 import hashlib
 import hmac
 import io
+import zipfile
 import ipaddress
 import json
 import logging
@@ -68,131 +69,59 @@ from aiogram.types import (
 )
 from aiogram.utils.chat_action import ChatActionSender
 
+from sdp.models import (
+    RuntimeSettings, DownloadRequest, FailureKind, FailureInfo, JobView, HistoryResponse, DownloadResponse, jobs_openapi,
+)
+
+from sdp import process_runtime
+from sdp.web_auth import ChatTarget, verify_webapp_init_data as verify_init_data
+from sdp import downloaders
+from sdp import http_routes
+from sdp import telegram_handlers
+from sdp.access import AccessPolicy, norm_ident, boolean_setting, bounded_setting
+from sdp.settings import SettingsRepository
+from sdp.database import Database
+from sdp.migrations import MIGRATIONS, EVENT_COLUMNS, migrate
+from sdp.queue import FairJobQueue as _FairJobQueue
+from sdp.engines import EngineRequest, EngineRegistry, YtdlpEngine, CobaltEngine, TikwmEngine
+
+class FairJobQueue(_FairJobQueue):
+    def __init__(self):
+        super().__init__(lambda key: tunable(key))
+
+from sdp.failures import (
+    _FAIL_PATTERNS, classify_failure, failure_info,
+)
+
+from sdp.cookie_format import (
+    _COOKIE_AUTH, _COOKIE_KEYS, _VOLATILE_COOKIES, _VOLATILE_DOMAINS, strip_volatile_cookies, parse_cookies_txt, _COBALT_SERVICES, cobalt_cookies_from, cookie_fingerprint, cookie_lifetime, classify_instagram_session,
+)
+
+from sdp.media_metadata import (
+    _best_image, photos_from_dump,
+)
+
 # ----------------------------------------------------------------------------
 # Config
 # ----------------------------------------------------------------------------
 
-class RuntimeSettings(BaseSettings):
-    """New operational limits, validated once without loading or logging secrets."""
-    model_config = SettingsConfigDict(env_prefix="SDP_", extra="ignore")
-    queue_limit: int = Field(default=100, ge=1, le=10000)
-    user_queue_limit: int = Field(default=10, ge=1, le=1000)
-    history_limit: int = Field(default=100, ge=1, le=500)
-    ffmpeg_concurrency: int = Field(default=2, ge=1, le=32)
-    retention_seconds: int = Field(default=3600, ge=0, le=86400)
-    retention_max_mb: int = Field(default=512, ge=0, le=10240)
-    disk_reserve_mb: int = Field(default=64, ge=0, le=4096)
 
 
 RUNTIME = RuntimeSettings()
 
 
-class DownloadRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
-    initData: str = Field(default="", max_length=16384)
-    url: str = Field(min_length=1, max_length=32768)
-    mode: str = Field(default="video", pattern="^(video|audio)$")
-    quality: int | None = Field(default=None, ge=0, le=4320)
-    abr: int | None = Field(default=None, ge=0, le=320)
-
-    @field_validator("quality", "abr", mode="before")
-    @classmethod
-    def auto_value(cls, value):
-        return None if value == "" else value
 
 
-class FailureKind(StrEnum):
-    AUTH = "auth_required"
-    UNAVAILABLE = "unavailable"
-    RATE_LIMIT = "rate_limited"
-    NETWORK = "network"
-    EXTRACTOR = "extractor"
-    RESOURCE = "resource"
-    UNKNOWN = "unknown"
 
 
-class FailureInfo(BaseModel):
-    kind: FailureKind
-    message_key: str
-    retryable: bool
 
 
-class JobView(BaseModel):
-    model_config = ConfigDict(extra="allow")
-    id: str
-    user_id: int | None
-    chat_id: int | None
-    ts: float
-    updated: float
-    source: str
-    mode: str
-    status: str
-    pct: float | None = None
-    url: str | None = None
-    failure: FailureInfo | None = None
 
 
-class HistoryResponse(BaseModel):
-    ok: bool
-    jobs: list[JobView]
-    next_before: float | None
-    next_before_id: str | None
 
 
-class DownloadResponse(BaseModel):
-    ok: bool
-    queued: int
-    job_ids: list[str]
 
 
-def jobs_openapi():
-    """Contract for the new jobs API; legacy admin endpoints are not covered yet."""
-    schemas = {}
-    for model in (DownloadRequest, DownloadResponse, HistoryResponse):
-        schema = model.model_json_schema(ref_template="#/components/schemas/{model}")
-        schemas.update(schema.pop("$defs", {}))
-        schemas[model.__name__] = schema
-    def response(model):
-        return {"description": "Success", "content": {"application/json": {
-            "schema": {"$ref": "#/components/schemas/" + model}}}}
-    paths = {
-        "/api/download": {"post": {
-            "description": "initData authentication is supplied in the JSON body.",
-            "requestBody": {"required": True, "content": {"application/json": {
-                "schema": {"$ref": "#/components/schemas/DownloadRequest"}}}},
-            "responses": {"200": response("DownloadResponse"),
-                          "400": {"description": "Invalid request"},
-                          "403": {"description": "Authentication or access denied"},
-                          "429": {"description": "Queue or request limit"}}}},
-        "/api/history": {"get": {
-            "security": [{"telegramInitData": []}],
-            "parameters": [{"in": "query", "name": key, "schema": schema}
-                           for key, schema in (("limit", {"type": "integer", "minimum": 1}),
-                                               ("before", {"type": "number"}),
-                                               ("before_id", {"type": "string"}),
-                                               ("status", {"type": "string"}),
-                                               ("q", {"type": "string"}))],
-            "responses": {"200": response("HistoryResponse"),
-                          "400": {"description": "Invalid cursor"},
-                          "403": {"description": "Authentication or access denied"}}}},
-    }
-    for action in ("cancel", "retry"):
-        paths["/api/jobs/{job_id}/" + action] = {"post": {
-            "security": [{"telegramInitData": []}],
-            "parameters": [{"in": "path", "name": "job_id", "required": True,
-                            "schema": {"type": "string"}}],
-            "responses": {"202": {"description": "Action accepted"},
-                          "403": {"description": "Authentication or access denied"},
-                          "404": {"description": "No accessible job"},
-                          "409": {"description": "Job state does not allow this action"},
-                          "429": {"description": "Queue or request limit"}}}}
-    paths["/api/jobs/{job_id}/retry"]["post"]["requestBody"] = {
-        "description": "Explicit acknowledgement when a previous delivery may have succeeded.",
-        "content": {"application/json": {"schema": {"type": "object", "properties": {
-            "confirm_duplicate_risk": {"type": "boolean", "default": False}}}}}}
-    return {"openapi": "3.1.0", "info": {"title": "SDP Jobs API", "version": "1.0.0"},
-            "paths": paths, "components": {"schemas": schemas, "securitySchemes": {
-                "telegramInitData": {"type": "apiKey", "in": "header", "name": "X-Telegram-Init-Data"}}}}
 
 def env_secret(name, default=""):
     """Read a secret from <NAME>_FILE if it is set, otherwise from <NAME>.
@@ -793,7 +722,7 @@ T = {
         "rep_lib": "\U0001f534 {name}: {cur} \u2192 {latest} (є оновлення)",
         "rep_ck_forever": "⚪ cookies: строк не вказаний; авторизацію не перевірено",
         "queue_full": "⏳ Черга заповнена. Спробуй після завершення поточних завдань.",
-        "rep_ck_expired": "\U0001f534 cookies: ПРОТЕРМІНОВАНІ",
+        "rep_ck_expired": "\U0001f534 cookies: ЧАС ОНОВИТИ",
         "rep_ck_soon": "\U0001f7e1 cookies: лишилось ~{days} дн.",
         "rep_ck_ok": "\U0001f7e2 cookies: ще ~{days} дн.",
         "no_platforms": "ЖОДНОЇ (всі вимкнено!)",
@@ -805,10 +734,10 @@ T = {
         "new_lib": "🆕 Вийшла нова версія {name} ({cur} → {latest}) — зробіть Pull and redeploy.",
         "done_long": "✅ Готово (зайняло {s} с).",
         "ck_saved": ("🍪 Cookies збережено: {n} записів ({sites}).\n"
-                     "Ключі: {auth}. Діють ще ~{days} дн.\n"
+                     "Ключі: {auth}. До планового оновлення ~{days} дн. Авторизацію не перевірено.\n"
                      "yt-dlp тепер основний для Instagram/Facebook."),
-        "ck_status": ("🍪 Cookies активні: {n} записів ({sites}).\n"
-                      "Ключі: {auth}. Діють ще ~{days} дн."),
+        "ck_status": ("🍪 Cookies збережені: {n} записів ({sites}).\n"
+                      "Ключі: {auth}. До планового оновлення ~{days} дн. Авторизацію не перевірено."),
         "ck_absent": "Cookies не підключені. Надішли файл cookies.txt сюди — я збережу.",
         "ck_no_auth": "⚠️ У файлі немає ключів сесії (sessionid/c_user). Експортуй cookies із залогіненого браузера.",
         "ck_bad": "⚠️ Не вдалося прочитати файл. Потрібен формат Netscape (cookies.txt).",
@@ -827,7 +756,7 @@ T = {
         "ck_expiring": ("⏳ Cookies спливають приблизно через {days} дн.\n"
                         "Онови сесію: зайди в акаунт, експортуй cookies.txt "
                         "і надішли файл сюди — я збережу."),
-        "ck_expired": ("🔴 Cookies протерміновані — приватні пости знову недоступні.\n"
+        "ck_expired": ("🔴 Настав строк планового оновлення cookies.\n"
                        "Надішли свіжий cookies.txt сюди, щоб відновити."),
         "ck_delete_fail": "⚠️ Не вдалося видалити файл cookies.",
         "cobalt_on": "увімк.",
@@ -879,7 +808,7 @@ T = {
         "rep_lib": "\U0001f534 {name}: {cur} \u2192 {latest} (update available)",
         "rep_ck_forever": "⚪ cookies: expiry unspecified; authentication not verified",
         "queue_full": "⏳ Queue is full. Try again after current jobs finish.",
-        "rep_ck_expired": "\U0001f534 cookies: EXPIRED",
+        "rep_ck_expired": "\U0001f534 cookies: REFRESH DUE",
         "rep_ck_soon": "\U0001f7e1 cookies: ~{days} days left",
         "rep_ck_ok": "\U0001f7e2 cookies: ~{days} days left",
         "no_platforms": "NONE (everything is disabled!)",
@@ -891,10 +820,10 @@ T = {
         "new_lib": "🆕 A new {name} version is out ({cur} → {latest}) — please run Pull and redeploy.",
         "done_long": "✅ Done (took {s}s).",
         "ck_saved": ("🍪 Cookies saved: {n} entries ({sites}).\n"
-                     "Keys: {auth}. Valid for ~{days} more days.\n"
+                     "Keys: {auth}. Refresh due in ~{days} days. Authentication unverified.\n"
                      "yt-dlp is now the primary engine for Instagram/Facebook."),
-        "ck_status": ("🍪 Cookies active: {n} entries ({sites}).\n"
-                      "Keys: {auth}. Valid for ~{days} more days."),
+        "ck_status": ("🍪 Cookies stored: {n} entries ({sites}).\n"
+                      "Keys: {auth}. Refresh due in ~{days} days. Authentication unverified."),
         "ck_absent": "No cookies yet. Send a cookies.txt file here and I will store it.",
         "ck_no_auth": "⚠️ No session keys in the file (sessionid/c_user). Export cookies from a logged-in browser.",
         "ck_bad": "⚠️ Could not read the file. Netscape format (cookies.txt) is required.",
@@ -913,7 +842,7 @@ T = {
         "ck_expiring": ("⏳ Cookies expire in about {days} days.\n"
                         "Refresh the session: log in, export cookies.txt "
                         "and send the file here — I will store it."),
-        "ck_expired": ("🔴 Cookies have expired — private posts are unavailable again.\n"
+        "ck_expired": ("🔴 Cookies are due for a scheduled refresh.\n"
                        "Send a fresh cookies.txt here to restore access."),
         "ck_delete_fail": "⚠️ Could not delete the cookies file.",
         "cobalt_on": "on",
@@ -985,6 +914,18 @@ def _extract_trim(text, urls=()):
 _progress = {}  # job_id -> dict
 _job_tasks = {}  # job_id -> isolated task; cancellation never cancels a whole batch
 _disk_reservations = {}
+_restoring = False
+
+
+
+
+_fair_jobs = FairJobQueue()
+
+
+async def dispatch_job(bot, message, url, is_private, want_audio, via, trim, quality, abr, job):
+    async with _fair_jobs.slot(job["user_id"]):
+        return await _execute_job(bot, message, url, is_private, want_audio,
+                                  via, trim, quality, abr, job)
 
 
 def reserve_job_disk(job):
@@ -1465,121 +1406,43 @@ async def cache_cleaner_loop():
             logger.info("Cache cleared (scheduled every %d days)", days)
 
 
+_database = Database(lambda: STATS_DB, lambda: RUNTIME.history_limit)
+_db_local = _database.local
+
 # ----------------------------------------------------------------------------
 # Stats / events (SQLite)
 # ----------------------------------------------------------------------------
 
 
-_db_local = threading.local()
 # Bumped when the file underneath is swapped (a restore). Every thread notices
 # on its next call and reopens instead of holding a handle to a deleted file.
 # Піднімається, коли файл під нами підмінили (відновлення). Кожен потік помічає
 # це на наступному виклику й перевідкриває зʼєднання замість того, щоб тримати
 # дескриптор видаленого файлу.
-_db_generation = 0
 
 
 def db_conn():
-    """A connection per thread, reused.
-
-    Every query used to open, configure and close its own connection. All the
-    DB work happens inside asyncio.to_thread, and that pool reuses a handful of
-    threads, so one connection each is both correct — SQLite objects belong to
-    the thread that made them — and much cheaper.
-    Раніше кожен запит відкривав, налаштовував і закривав власне зʼєднання. Уся
-    робота з базою йде через asyncio.to_thread, а цей пул перевикористовує
-    кілька потоків, тож по зʼєднанню на потік і коректно — обʼєкти SQLite
-    належать потоку, що їх створив, — і значно дешевше.
-    """
-    con = getattr(_db_local, "con", None)
-    if con is not None and getattr(_db_local, "gen", -1) == _db_generation:
-        return con
-    if con is not None:
-        try:
-            con.close()
-        except Exception:  # noqa: BLE001
-            pass
-    con = sqlite3.connect(STATS_DB, timeout=10)
-    con.row_factory = sqlite3.Row
-    # WAL lets readers work while a write is in flight; without it the panel
-    # blocks every time an event is recorded.
-    # WAL дозволяє читати під час запису; без нього панель блокується щоразу,
-    # коли записується подія.
-    con.execute("PRAGMA journal_mode=WAL")
-    con.execute("PRAGMA synchronous=NORMAL")
-    _db_local.con = con
-    _db_local.gen = _db_generation
-    return con
+    return _database.connection()
 
 
 def db_reopen():
-    """Tell every thread its connection is stale."""
-    global _db_generation
-    _db_generation += 1
+    _database.reopen()
 
 
 # Schema history. Each step runs once, in order, and the file remembers how far
 # it got in PRAGMA user_version.
 # Історія схеми. Кожен крок виконується один раз і по порядку, а файл памʼятає,
 # де зупинився, у PRAGMA user_version.
-def _mig_1_base(con):
-    con.execute(
-        "CREATE TABLE IF NOT EXISTS events("
-        "id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER, user_id INTEGER, "
-        "chat_id INTEGER, chat_type TEXT, chat_title TEXT, platform TEXT, "
-        "source TEXT, url TEXT, status TEXT, via TEXT)")
-    con.execute("CREATE TABLE IF NOT EXISTS settings(key TEXT PRIMARY KEY, value TEXT)")
-    con.execute(
-        "CREATE TABLE IF NOT EXISTS access("
-        "kind TEXT, ident TEXT, level TEXT, label TEXT, PRIMARY KEY(kind, ident))")
-    # Columns added after the first release. Asking what is there beats trying
-    # and swallowing the error: a failed ALTER used to be indistinguishable
-    # from a locked database or a corrupt file.
-    # Стовпці, додані після першого релізу. Спитати, що вже є, краще, ніж
-    # спробувати й проковтнути помилку: невдалий ALTER не відрізнявся від
-    # заблокованої бази чи зіпсованого файлу.
-    have = {r[1] for r in con.execute("PRAGMA table_info(events)")}
-    for name, decl in (("size", "INTEGER"), ("thumb_id", "TEXT")):
-        if name not in have:
-            con.execute("ALTER TABLE events ADD COLUMN %s %s" % (name, decl))
 
 
-def _mig_2_whitelist(con):
-    """The one-time move to the simple model: a whitelist of chats, no levels."""
-    row = con.execute("SELECT value FROM settings WHERE key='whitelist'").fetchone()
-    if row is not None:
-        return
-    old = con.execute("SELECT value FROM settings WHERE key='access_mode'").fetchone()
-    con.execute("INSERT INTO settings(key,value) VALUES('whitelist',?)",
-                ("0" if (not old or old[0] == "open") else "1",))
-    con.execute("DELETE FROM access WHERE kind<>'chat'")
-    con.execute("UPDATE access SET level='full'")
-    logger.info("Access model migrated to the chat whitelist")
 
 
-def _mig_3_indexes(con):
-    """The panel groups by these columns; without indexes each was a full scan."""
-    con.execute("CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts)")
-    con.execute("CREATE INDEX IF NOT EXISTS idx_events_chat ON events(chat_id)")
-    con.execute("CREATE INDEX IF NOT EXISTS idx_events_source ON events(source)")
-    con.execute("CREATE INDEX IF NOT EXISTS idx_events_status ON events(status)")
 
 
-def _mig_4_cookie_metadata(con):
-    con.execute("CREATE TABLE IF NOT EXISTS cookie_metadata("
-                "fingerprint TEXT PRIMARY KEY, uploaded_at INTEGER NOT NULL)")
 
 
-def _mig_5_jobs(con):
-    con.execute("CREATE TABLE IF NOT EXISTS jobs("
-                "id TEXT PRIMARY KEY, user_id INTEGER, chat_id INTEGER, "
-                "created REAL NOT NULL, updated REAL NOT NULL, status TEXT NOT NULL, "
-                "payload TEXT NOT NULL)")
-    con.execute("CREATE INDEX IF NOT EXISTS idx_jobs_owner ON jobs(user_id, created)")
 
 
-MIGRATIONS = (_mig_1_base, _mig_2_whitelist, _mig_3_indexes, _mig_4_cookie_metadata,
-              _mig_5_jobs)
 
 
 async def save_job(job):
@@ -1587,61 +1450,48 @@ async def save_job(job):
 
 
 async def save_jobs(jobs):
-    if LITE:
-        return
-    rows = [(job["id"], job["user_id"], job["chat_id"], job["ts"], job["updated"],
-             job["status"], json.dumps(job, ensure_ascii=False, allow_nan=False)) for job in jobs]
-    async with aiosqlite.connect(STATS_DB, timeout=10) as con:
-        await con.executemany(
-            "INSERT INTO jobs VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
-            "updated=excluded.updated,status=excluded.status,payload=excluded.payload "
-            "WHERE excluded.updated>=jobs.updated",
-            rows)
-        await con.commit()
+    if not LITE:
+        await _database.save_jobs(jobs)
 
 
 async def job_history(uid, admin=False, limit=50, before=None, status=None, search="", before_id=None):
-    clauses, params = [], []
-    if not admin:
-        # Group activity is not automatically exposed in a personal Mini App.
-        clauses.append("user_id=? AND chat_id=?")
-        params.extend((uid, uid))
-    if before is not None:
-        if before_id:
-            clauses.append("(created<? OR (created=? AND id<?))")
-            params.extend((before, before, before_id))
-        else:
-            clauses.append("created<?")
-            params.append(before)
-    if status:
-        clauses.append("status=?")
-        params.append(status)
-    if search:
-        clauses.append("json_extract(payload,'$.url') LIKE ? ESCAPE '\\'")
-        params.append("%" + search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%")
-    where = " WHERE " + " AND ".join(clauses) if clauses else ""
-    async with aiosqlite.connect(STATS_DB, timeout=10) as con:
-        cursor = await con.execute("SELECT payload FROM jobs" + where +
-                                   " ORDER BY created DESC,id DESC LIMIT ?",
-                                   (*params, min(RUNTIME.history_limit, max(1, limit))))
-        return [json.loads(row[0]) for row in await cursor.fetchall()]
+    return await _database.history(uid, admin, limit, before, status, search, before_id)
 
 
 async def recover_jobs():
-    """Never blindly resend after a crash: delivery may already have happened."""
+    if not LITE:
+        await _database.recover_jobs()
+
+
+async def resume_queued_jobs(bot):
+    """Resume only private jobs durably known not to have begun delivery."""
     if LITE:
         return
     async with aiosqlite.connect(STATS_DB, timeout=10) as con:
-        cursor = await con.execute("SELECT payload FROM jobs WHERE status NOT IN "
-                                   "('done','error','toobig','cancelled','interrupted')")
-        for row in await cursor.fetchall():
-            job = json.loads(row[0])
-            job["interrupted_stage"] = job["status"]
-            job["delivery_uncertain"] = job["status"] == "sending"
-            job.update(status="interrupted", updated=time.time(), eta=None, speed=None)
-            await con.execute("UPDATE jobs SET status=?,updated=?,payload=? WHERE id=?",
-                              (job["status"], job["updated"], json.dumps(job), job["id"]))
-        await con.commit()
+        cursor = await con.execute("SELECT payload FROM jobs WHERE status='interrupted' ORDER BY created,id")
+        rows = await cursor.fetchall()
+    for row in rows:
+        job = json.loads(row[0])
+        uid = job.get("user_id")
+        if (job.get("interrupted_stage") != "queued" or job.get("delivery_uncertain")
+                or job.get("cancel_requested") or not uid or job.get("chat_id") != uid):
+            continue
+        level = resolve_access(uid, None, uid, False)
+        urls = extract_urls(job.get("url", ""))
+        extended = level in ("extended", "admin")
+        if (level == "none" or len(urls) != 1 or
+                (not extended and (_needs_extended(urls[0]) or job["mode"] == "audio"))):
+            continue
+        active = [j for j in _progress.values() if j["status"] == "queued"]
+        if (len(active) >= RUNTIME.queue_limit or
+                sum(j["user_id"] == uid for j in active) >= RUNTIME.user_queue_limit):
+            continue
+        job.update(status="queued", updated=time.time())
+        _progress[job["id"]] = job
+        await save_job(job)
+        spawn(process_url(bot, ChatTarget(bot, uid), urls[0], extended, job["mode"] == "audio",
+                          job.get("via", "miniapp"), job.get("trim"), job.get("quality"),
+                          job.get("abr"), job))
 
 
 async def persist_progress_loop():
@@ -1667,7 +1517,7 @@ def retained_media_path(item):
     if not isinstance(item, dict):
         return None
     name = item.get("name", "")
-    if not isinstance(name, str) or not re.fullmatch(r"[a-f0-9]{12}\.(video|audio)", name):
+    if not isinstance(name, str) or not re.fullmatch(r"[a-f0-9]{12}\.(video|audio|album)", name):
         return None
     root = Path(STATS_DB).resolve().parent / "retained-media"
     path = root / name
@@ -1685,7 +1535,7 @@ def retain_failed_upload(path, kind, job_id):
     """Keep a failed single-file upload briefly; bounded, private, no source fetch."""
     if LITE or not RUNTIME.retention_seconds or not RUNTIME.retention_max_mb:
         return None
-    if kind not in {"video", "audio"} or not re.fullmatch(r"[a-f0-9]{12}", job_id):
+    if kind not in {"video", "audio", "album"} or not re.fullmatch(r"[a-f0-9]{12}", job_id):
         return None
     root = Path(STATS_DB).resolve().parent / "retained-media"
     with _retention_lock:
@@ -1693,7 +1543,7 @@ def retain_failed_upload(path, kind, job_id):
             return None
         root.mkdir(mode=0o700, exist_ok=True)
         files = [p for p in root.iterdir() if p.is_file() and not p.is_symlink()
-                 and re.fullmatch(r"[a-f0-9]{12}\.(video|audio)", p.name)]
+                 and re.fullmatch(r"[a-f0-9]{12}\.(video|audio|album)", p.name)]
         for old in files:
             if old.stat().st_mtime + RUNTIME.retention_seconds <= time.time():
                 old.unlink(missing_ok=True)
@@ -1733,7 +1583,7 @@ def clean_retained_media():
             return
         for path in root.iterdir():
             if (path.is_file() and not path.is_symlink()
-                    and re.fullmatch(r"[a-f0-9]{12}\.(video|audio)", path.name)
+                    and re.fullmatch(r"[a-f0-9]{12}\.(video|audio|album)", path.name)
                     and path.stat().st_mtime + RUNTIME.retention_seconds <= time.time()):
                 path.unlink(missing_ok=True)
 
@@ -1743,6 +1593,14 @@ async def send_retained(message, item):
     if src is None:
         raise FileNotFoundError("Retained media expired")
     with tempfile.TemporaryDirectory(prefix="vbot_retry_", dir=WORK_DIR) as work:
+        if item["kind"] == "album":
+            media = await asyncio.to_thread(read_retained_album, src, Path(work))
+            await send_album_files(message, media)
+            try:
+                src.unlink(missing_ok=True)
+            except OSError:
+                logger.warning("Retained album cleanup deferred")
+            return "sent"
         path = Path(work) / ("media.mp3" if item["kind"] == "audio" else "media.mp4")
         await asyncio.to_thread(shutil.copyfile, src, path)
         if item["kind"] == "video":
@@ -1756,35 +1614,75 @@ async def send_retained(message, item):
             logger.warning("Retained upload cleanup deferred")
         return "sent"
 
+
+def retain_album(media, job_id):
+    if not RUNTIME.retention_seconds or not RUNTIME.retention_max_mb:
+        return None
+    if sum(Path(one.media.path).stat().st_size for one in media) > RUNTIME.retention_max_mb * 1024 * 1024:
+        return None
+    with tempfile.TemporaryDirectory(prefix="vbot_album_", dir=WORK_DIR) as work:
+        archive = Path(work) / "album.zip"
+        with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_STORED) as output:
+            for index, one in enumerate(media):
+                kind = "photo" if isinstance(one, InputMediaPhoto) else "video"
+                output.write(one.media.path, f"{index:06d}.{kind}")
+        return retain_failed_upload(archive, "album", job_id)
+
+
+def read_retained_album(archive, root):
+    media = []
+    with zipfile.ZipFile(archive) as source:
+        entries = source.infolist()
+        if (not entries or len(entries) > 1000 or
+                sum(entry.file_size for entry in entries) > RUNTIME.retention_max_mb * 1024 * 1024):
+            raise ValueError("Invalid retained album size")
+        for index, entry in enumerate(entries):
+            if not re.fullmatch(r"[0-9]{6}\.(photo|video)", entry.filename):
+                raise ValueError("Invalid retained album entry")
+            path = root / str(index)
+            with source.open(entry) as incoming, path.open("xb") as output:
+                shutil.copyfileobj(incoming, output)
+            cls = InputMediaPhoto if entry.filename.endswith(".photo") else InputMediaVideo
+            media.append(cls(media=FSInputFile(path)))
+    return media
+
+
+async def send_album_files(message, media):
+    sent_count = 0
+    try:
+        for group in _chunked(media, 10):
+            await job_stage("sending")
+            if len(group) == 1:
+                one = group[0]
+                if isinstance(one, InputMediaPhoto):
+                    await message.reply_photo(one.media, disable_notification=True)
+                else:
+                    w, h, duration = await probe_video(Path(one.media.path))
+                    await message.reply_video(one.media, supports_streaming=True,
+                                              width=w or None, height=h or None,
+                                              duration=duration or None, disable_notification=True)
+            else:
+                await message.reply_media_group(group, disable_notification=True)
+            sent_count += len(group)
+    except (Exception, asyncio.CancelledError) as exc:
+        job = _JOB.get()
+        if job is not None:
+            job["delivery_uncertain"] = not isinstance(exc, (TelegramBadRequest, TelegramForbiddenError))
+            job["album_sent_count"] = job.get("album_sent_count", 0) + sent_count
+            try:
+                job["retained"] = await asyncio.to_thread(retain_album, media[sent_count:], job["id"])
+            except Exception:
+                logger.warning("Could not retain album for job %s", job["id"])
+        raise
+
 # What every event row is written with. Used to vet a restored file before it
 # replaces the live one — see restore_backup().
 # Чим записується кожна подія. Використовується, щоб перевірити файл
 # відновлення, перш ніж він замінить робочий — див. restore_backup().
-EVENT_COLUMNS = frozenset((
-    "ts", "user_id", "chat_id", "chat_type", "chat_title",
-    "platform", "source", "url", "status", "via",
-))
 
 
 def db_migrate(con):
-    """Run the steps this file has not seen yet. Returns the resulting version."""
-    version = con.execute("PRAGMA user_version").fetchone()[0]
-    if version > len(MIGRATIONS):
-        raise RuntimeError("Database schema is newer than this bot; use a compatible backup")
-    for number, step in enumerate(MIGRATIONS, start=1):
-        if version >= number:
-            continue
-        try:
-            con.execute("BEGIN IMMEDIATE")
-            step(con)
-            con.execute("PRAGMA user_version=%d" % number)
-            con.commit()
-        except BaseException:
-            con.rollback()
-            raise
-        logger.info("Database migrated to version %d", number)
-        version = number
-    return version
+    return migrate(con, MIGRATIONS)
 
 
 def db_init():
@@ -1858,39 +1756,15 @@ def _source_label(url, platform, want_audio):
 
 
 def _db_query(sql, params=()):
-    try:
-        rows = [dict(r) for r in db_conn().execute(sql, params).fetchall()]
-        return rows
-    except Exception:  # noqa: BLE001
-        logger.exception("db_query failed")
-        return []
+    return _database.query(sql, params)
 
 
 def db_stats_sync():
-    total = _db_query("SELECT COUNT(*) c FROM events")
-    ok = _db_query("SELECT COUNT(*) c FROM events WHERE status IN ('sent','sent_silent')")
-    fail = _db_query("SELECT COUNT(*) c FROM events WHERE status IN ('fail','error','toobig')")
-    by_source = _db_query(
-        "SELECT source, COUNT(*) c FROM events GROUP BY source ORDER BY c DESC"
-    )
-    by_chat = _db_query(
-        "SELECT COALESCE(chat_title, CAST(chat_id AS TEXT)) name, chat_type, COUNT(*) c "
-        "FROM events GROUP BY chat_id ORDER BY c DESC LIMIT 50"
-    )
-    return {
-        "total": total[0]["c"] if total else 0,
-        "ok": ok[0]["c"] if ok else 0,
-        "fail": fail[0]["c"] if fail else 0,
-        "by_source": by_source,
-        "by_chat": by_chat,
-    }
+    return _database.stats()
 
 
 def db_events_sync(limit):
-    return _db_query(
-        "SELECT ts, source, status, url, chat_title, chat_type, via, size, thumb_id "
-        "FROM events ORDER BY id DESC LIMIT ?", (int(limit),)
-    )
+    return _database.events(limit)
 
 
 # ----------------------------------------------------------------------------
@@ -1903,6 +1777,7 @@ def db_events_sync(limit):
 # адмін», а не до «обмежень не знайдено» — див. resolve_access().
 _db_healthy = True
 
+_settings_repository = SettingsRepository(lambda: db_conn(), lambda sql, params=(): _db_query(sql, params))
 _settings = {}
 _access = {}  # ("chat", chat_id) -> "full"  — the whitelist, no tiers
 
@@ -1913,9 +1788,7 @@ def settings_load_sync():
         rebuild_url_pattern()
         return
     try:
-        con = db_conn()
-        _settings = {r[0]: r[1] for r in con.execute("SELECT key,value FROM settings")}
-        _access = {(r[0], r[1]): r[2] for r in con.execute("SELECT kind,ident,level FROM access")}
+        _settings, _access = _settings_repository.load()
         rebuild_url_pattern()
     except Exception:  # noqa: BLE001
         global _db_healthy
@@ -1967,9 +1840,7 @@ FLAGS = {
 
 def flag(key):
     raw = _settings.get(key)
-    if raw is None:
-        return bool(FLAGS[key]())
-    return str(raw).strip().lower() in ("1", "true", "yes", "on")
+    return bool(FLAGS[key]()) if raw is None else boolean_setting(raw)
 
 
 def verify_media():
@@ -1981,62 +1852,26 @@ def cobalt_on():
 
 
 def tunable(key):
-    """Live value: DB setting if present, otherwise the env/default one."""
-    env_default, cast, lo, hi = TUNABLES[key]
-    raw = _settings.get(key)
-    if raw is None:
-        return env_default()
-    try:
-        return max(lo, min(hi, cast(raw)))
-    except (TypeError, ValueError):
-        return env_default()
+    return bounded_setting(_settings.get(key), TUNABLES[key])
 
 
 def set_setting_sync(key, value):
-    if LITE:
-        return
-    try:
-        con = db_conn()
-        con.execute(
-            "INSERT INTO settings(key,value) VALUES(?,?) "
-            "ON CONFLICT(key) DO UPDATE SET value=excluded.value", (key, str(value))
-        )
-        con.commit()
-    except Exception:  # noqa: BLE001
-        logger.exception("set_setting failed")
+    if not LITE:
+        _settings_repository.set(key, value)
 
 
 def access_add_sync(kind, ident, level, label):
-    try:
-        con = db_conn()
-        con.execute(
-            "INSERT INTO access(kind,ident,level,label) VALUES(?,?,?,?) "
-            "ON CONFLICT(kind,ident) DO UPDATE SET level=excluded.level, label=excluded.label",
-            (kind, ident, level, label),
-        )
-        con.commit()
-    except Exception:  # noqa: BLE001
-        logger.exception("access_add failed")
+    _settings_repository.add_access(kind, ident, level, label)
 
 
 def access_remove_sync(kind, ident):
-    try:
-        con = db_conn()
-        con.execute("DELETE FROM access WHERE kind=? AND ident=?", (kind, ident))
-        con.commit()
-    except Exception:  # noqa: BLE001
-        logger.exception("access_remove failed")
+    _settings_repository.remove_access(kind, ident)
 
 
 def access_list_sync():
-    return _db_query(
-        "SELECT kind,ident,level,label FROM access WHERE kind='chat' ORDER BY label, ident")
+    return _settings_repository.list_access()
 
 
-def norm_ident(kind, raw):
-    """A chat id: -1001234567890 (groups) or a plain number."""
-    raw = (raw or "").strip().replace(" ", "")
-    return raw if raw.lstrip("-").isdigit() else ""
 
 
 def whitelist_on():
@@ -2049,30 +1884,12 @@ def chat_allowed(chat_id):
 
 
 def resolve_access(user_id, username, chat_id, is_group=False):
-    """Return 'admin', 'extended' (full access), 'lite' or 'none'."""
-    if LITE:
-        # Groups only, and only the ones allowed (empty list = any group).
-        if not is_group:
-            return "none"
-        if ALLOWED_CHATS and str(chat_id) not in ALLOWED_CHATS:
-            return "none"
-        return "lite"
-    if ADMIN_ID and user_id == ADMIN_ID:
-        return "admin"
-    # An unreadable database must not read as "no restrictions configured".
-    # The settings load leaves them empty, whitelist_on() then answers False,
-    # and a corrupt file would quietly turn a restricted bot into an open one.
-    # Нечитабельна база не має означати «обмежень не налаштовано». Завантаження
-    # налаштувань лишає їх порожніми, whitelist_on() відповідає False — і
-    # зіпсований файл тихо перетворював обмеженого бота на відкритого.
-    if not _db_healthy:
-        return "none"
-    if not whitelist_on():
-        return "extended"
-    if is_group:
-        return "extended" if chat_allowed(chat_id) else "none"
-    # Whitelist on: private chats are the admin's only.
-    return "none"
+    policy = AccessPolicy(
+        lite=LITE, admin_id=ADMIN_ID, database_healthy=_db_healthy,
+        whitelist=whitelist_on(), allowed_groups=frozenset(ALLOWED_CHATS),
+        listed_chats=frozenset(ident for kind, ident in _access if kind == "chat"),
+    )
+    return policy.resolve(user_id, chat_id, is_group)
 
 
 # ----------------------------------------------------------------------------
@@ -2234,50 +2051,15 @@ def _is_playlist(url):
 
 
 async def ytdlp_playlist_entries(url):
-    args = ["yt-dlp", "--flat-playlist", "--no-warnings",
-            "--playlist-end", str(tunable("playlist_max")), "--print", "%(url)s"]
-    _with_auth(args, url)
-    args.append(url)
-    try:
-        out, _ = await capture_process(args, timeout=90)
-        lines = out.decode("utf-8", "ignore").splitlines()
-        return [ln.strip() for ln in lines
-                if ln.strip().startswith("http")][:tunable("playlist_max")]
-    except Exception:  # noqa: BLE001
-        logger.warning("playlist expand failed: %s", url)
-        return []
+    return await _downloaders.ytdlp_playlist_entries(url)
 
 
 async def expand_targets(urls, allow_playlist):
-    out = []
-    for u in urls:
-        if _is_playlist(u):
-            if not allow_playlist:
-                continue
-            out.extend(await ytdlp_playlist_entries(u) or [])
-            continue
-        out.append(u)
-    seen, res = set(), []
-    for u in out:
-        if u not in seen:
-            seen.add(u)
-            res.append(u)
-    return res[:25]
+    return await _downloaders.expand_targets(urls, allow_playlist)
 
 
 async def resolve_redirect(url):
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(
-                url,
-                allow_redirects=True,
-                timeout=aiohttp.ClientTimeout(total=15),
-                headers={"User-Agent": USER_AGENT},
-            ) as resp:
-                return str(resp.url)
-    except Exception:  # noqa: BLE001
-        logger.warning("Could not resolve redirect for %s", url)
-        return url
+    return await _downloaders.resolve_redirect(url)
 
 
 # ----------------------------------------------------------------------------
@@ -2306,142 +2088,38 @@ if POT_PROVIDER_URL:
     ]
 
 def common_ytdlp():
-    """Base yt-dlp args + the two knobs that can change without a restart."""
-    args = list(_COMMON_YTDLP)
-    frags = tunable("frag_concurrency")
-    if frags > 1:
-        args += ["--concurrent-fragments", str(frags)]
-    if flag("ytdlp_sleep"):
-        args += ["--sleep-requests", "1",
-                 "--min-sleep-interval", "1",
-                 "--max-sleep-interval", "3"]
-    return args
+    return _downloaders.common_ytdlp()
 
 
 def _merge_fmt(height):
-    # best video (<=height) + best audio, merged. Final "/b" grabs any best
-    # format — required for TikTok/IG whose formats carry no height metadata.
-    return "bv*[height<={h}]+ba/b[height<={h}]/b".format(h=height)
+    return _downloaders._merge_fmt(height)
 
 
 def _combined_fmt(height):
-    # a single progressive file (almost always carries audio) — used as a retry
-    # when the merged result came out silent or corrupt.
-    return "b[height<={h}]/b".format(h=height)
+    return _downloaders._combined_fmt(height)
 
 
 def _with_auth(args, url=None):
-    if COOKIES_FILE and Path(COOKIES_FILE).exists():
-        args += ["--cookies", COOKIES_FILE]
-    if PROXY:
-        args += ["--proxy", PROXY]
-    # TikTok serves a logged-in visitor a different page layout than yt-dlp's
-    # HTML parser expects, and the extraction dies on "Unable to extract
-    # universal data for rehydration". Pointing it at the mobile API skips the
-    # page entirely. Set TIKTOK_API_HOSTNAME to an empty value to turn this off.
-    # Залогіненому відвідувачу TikTok віддає іншу верстку, ніж очікує HTML-парсер
-    # yt-dlp, і видобування падає з "Unable to extract universal data for
-    # rehydration". Похід у мобільний API обходить сторінку взагалі. Щоб
-    # вимкнути — лиши TIKTOK_API_HOSTNAME порожнім.
-    if url and TIKTOK_API_HOSTNAME and "tiktok" in url.lower():
-        args += ["--extractor-args", "tiktok:api_hostname=" + TIKTOK_API_HOSTNAME]
-    return args
+    return _downloaders._with_auth(args, url)
 
 
 @asynccontextmanager
 async def managed_process(args, **kwargs):
-    """Own subprocess lifetime and isolate yt-dlp's writable cookie jar per call."""
-    proc = None
-    # Cookies and child process lifetime must end together, including cancellation.
-    with tempfile.TemporaryDirectory(prefix="vbot_process_", dir=WORK_DIR) as work:
-        args = list(args)
-        if "--cookies" in args:
-            index = args.index("--cookies") + 1
-            snapshot = Path(work) / "session.txt"
-            with snapshot.open("xb") as output:
-                os.chmod(snapshot, 0o600)
-                output.write(Path(args[index]).read_bytes())
-            args[index] = str(snapshot)
-        try:
-            media = Path(args[0]).stem.lower() in {"ffmpeg", "ffprobe"}
-            acquired = False
-            if media:
-                await _media_gate.acquire()
-                acquired = True
-            proc = await asyncio.create_subprocess_exec(
-                *args, start_new_session=(os.name != "nt"), **kwargs)
-            yield proc
-        finally:
-            try:
-                if proc is not None and proc.returncode is None:
-                    try:
-                        if os.name != "nt":
-                            os.killpg(proc.pid, signal.SIGKILL)
-                        else:
-                            proc.kill()
-                    except ProcessLookupError:
-                        pass
-                    await proc.wait()
-            finally:
-                if acquired:
-                    _media_gate.release()
+    async with process_runtime.managed_process(args, work_dir=WORK_DIR, media_gate=_media_gate, **kwargs) as proc:
+        yield proc
 
 
 async def capture_process(args, timeout):
-    async def run():
-        async with managed_process(args, stdout=asyncio.subprocess.PIPE,
-                                   stderr=asyncio.subprocess.DEVNULL) as proc:
-            out, err = await asyncio.wait_for(proc.communicate(), timeout=timeout)
-            if proc.returncode:
-                raise RuntimeError("Media metadata process failed")
-            return out, err
-    if Path(args[0]).stem.lower() == "yt-dlp":
-        async with download_semaphore:
-            return await run()
-    return await run()
+    return await process_runtime.capture_process(args, timeout, process_factory=managed_process,
+                                                 download_limiter=download_semaphore)
 
 
 def _build_ytdlp_args(url, out_template, fmt):
-    args = [
-        "yt-dlp",
-        "-f",
-        fmt,
-        "--merge-output-format",
-        "mp4",
-        "-o",
-        out_template,
-    ] + common_ytdlp()
-    _with_auth(args, url)
-    trim = _TRIM.get()
-    if trim:
-        # Trim to [start-end]; native downloader only (aria2 has no sections).
-        args += ["--download-sections", "*%d-%d" % (trim[0], trim[1]),
-                 "--force-keyframes-at-cuts"]
-    args.append(url)
-    return args
+    return _downloaders._build_ytdlp_args(url, out_template, fmt)
 
 
 def _build_ytdlp_audio_args(url, out_template):
-    args = [
-        "yt-dlp",
-        "-f",
-        "bestaudio/best",
-        "-x",
-        "--audio-format",
-        "mp3",
-        "--audio-quality",
-        (str(_ABR.get()) + "K") if _ABR.get() else "0",
-        "--embed-metadata",  # записати назву/виконавця в ID3-теги
-        "-o",
-        out_template,
-    ] + common_ytdlp()
-    _with_auth(args, url)
-    trim = _TRIM.get()
-    if trim:
-        args += ["--download-sections", "*%d-%d" % (trim[0], trim[1]),
-                 "--force-keyframes-at-cuts"]
-    args.append(url)
-    return args
+    return _downloaders._build_ytdlp_audio_args(url, out_template)
 
 
 # Why a download failed. One message for every cause told the user nothing and
@@ -2451,44 +2129,6 @@ def _build_ytdlp_audio_args(url, out_template):
 # користувачу нічого й відправляло його в логи — а для self-hosted бота це
 # означає «питай власника». Порядок важливий: перемагає перший збіг, тож
 # конкретні йдуть раніше.
-_FAIL_PATTERNS = (
-    ("err_age", ("age-restricted", "confirm your age", "18 years old",
-                 "not be comfortable for some audiences")),
-    # "log in to access" and "unreachable" are how the Instagram story
-    # extractor phrases it, and neither matched anything here — so a story the
-    # account cannot see was reported as a plain download failure.
-    # "log in to access" і "unreachable" — саме так формулює екстрактор сторіс
-    # в Instagram, і жодне з них сюди не підпадало: сторіс, якої акаунт не
-    # бачить, повідомлялась як звичайна невдача завантаження.
-    ("err_private", ("private", "login required", "log in for access",
-                     "log in to access", "you need to log in",
-                     "content is unreachable",
-                     "sign in to confirm", "requires authentication",
-                     "this account is private")),
-    # "available in your country" covers both the plain "not available in your
-    # country" and yt-dlp's actual wording, "has not made this video available
-    # in your country" — the negation sits far from the phrase.
-    # "available in your country" покриває і просте "not available in your
-    # country", і справжнє формулювання yt-dlp "has not made this video
-    # available in your country" — заперечення там стоїть далеко від фрази.
-    ("err_geo", ("not available from your location", "geo restrict", "geo-restrict",
-                 "blocked it in your country", "available in your country")),
-    ("err_gone", ("video unavailable", "has been removed", "no longer available",
-                  "does not exist", "account has been terminated",
-                  "http error 404", "post not found")),
-    ("err_extractor", ("unable to extract", "unexpected response",
-                       "please report this issue", "no video formats found",
-                       "unsupported url")),
-    # Not a property of the link at all — the machine ran out of room. It has
-    # to be told apart from the rest, because every lower rung of the quality
-    # ladder will hit the same wall.
-    # Взагалі не властивість посилання — на машині скінчилось місце. Це треба
-    # відрізняти від решти, бо кожна нижча сходинка драбини впреться в ту саму
-    # стіну.
-    ("no_space", ("no space left on device", "errno 28", "disk quota exceeded")),
-    ("err_rate", ("http error 429", "too many requests", "rate limit exceeded")),
-    ("err_network", ("connection reset", "connection refused", "timed out", "temporary failure")),
-)
 
 # The reason for the last failure inside this job, so the final message can
 # name it instead of shrugging.
@@ -2497,13 +2137,6 @@ _FAIL_PATTERNS = (
 _FAIL_REASON = contextvars.ContextVar("fail_reason", default=None)
 
 
-def classify_failure(text):
-    """Map an engine's complaint onto an i18n key."""
-    low = (text or "").lower()
-    for key, needles in _FAIL_PATTERNS:
-        if any(n in low for n in needles):
-            return key
-    return "err_download"
 
 
 def note_failure(text):
@@ -2518,93 +2151,14 @@ def note_failure(text):
     return key
 
 
-def failure_info(text):
-    key = classify_failure(text)
-    kind = {
-        "err_private": FailureKind.AUTH, "err_age": FailureKind.AUTH,
-        "err_gone": FailureKind.UNAVAILABLE, "err_geo": FailureKind.UNAVAILABLE,
-        "err_rate": FailureKind.RATE_LIMIT, "err_network": FailureKind.NETWORK,
-        "err_extractor": FailureKind.EXTRACTOR, "no_space": FailureKind.RESOURCE,
-    }.get(key, FailureKind.UNKNOWN)
-    return FailureInfo(kind=kind, message_key=key,
-                       retryable=kind in {FailureKind.RATE_LIMIT, FailureKind.NETWORK})
 
 
 async def _run_ytdlp(args, work_dir, label, url):
-    job = _JOB.get()
-    if job is not None:
-        # Enable machine-readable progress lines (disable the quiet flag).
-        args = [a for a in args if a != "--no-progress"]
-        tail_url = args[-1]
-        args = args[:-1] + ["--newline", "--progress-template", PROGRESS_TEMPLATE, tail_url]
-        job["status"] = "downloading"
-        job["updated"] = time.time()
-
-    timeout = 1800 if _is_full_youtube(url) else 600
-    async with download_semaphore:
-        logger.info("yt-dlp %s: %s", label, url)
-        stderr_buf = []
-        try:
-            async with managed_process(args, stdout=asyncio.subprocess.PIPE,
-                                       stderr=asyncio.subprocess.PIPE) as proc:
-                async def _drain_stdout():
-                    buf = b""
-                    while True:
-                        chunk = await proc.stdout.read(512)
-                        if not chunk:
-                            break
-                        buf = (buf + chunk).replace(b"\r", b"\n")
-                        while b"\n" in buf:
-                            raw, buf = buf.split(b"\n", 1)
-                            if job is not None:
-                                _update_job_progress(job, raw.decode("utf-8", "ignore"))
-                        buf = buf[-65536:]
-
-                async def _drain_stderr():
-                    while True:
-                        chunk = await proc.stderr.read(4096)
-                        if not chunk:
-                            break
-                        stderr_buf.append(chunk)
-                        if len(stderr_buf) > 16:
-                            del stderr_buf[0]
-
-                await asyncio.wait_for(
-                    asyncio.gather(_drain_stdout(), _drain_stderr()), timeout=timeout
-                )
-                await asyncio.wait_for(proc.wait(), timeout=30)
-        except asyncio.CancelledError:
-            shutil.rmtree(work_dir, ignore_errors=True)
-            raise
-        except asyncio.TimeoutError:
-            shutil.rmtree(work_dir, ignore_errors=True)
-            return None, t("err_timeout")
-        except Exception as exc:  # noqa: BLE001
-            shutil.rmtree(work_dir, ignore_errors=True)
-            logger.exception("yt-dlp launch error")
-            return None, t("err_internal", err=exc)
-
-    if proc.returncode != 0:
-        shutil.rmtree(work_dir, ignore_errors=True)
-        err = b"".join(stderr_buf).decode("utf-8", "ignore").strip().splitlines()
-        logger.warning("yt-dlp fail (%s): %s", url, err[-1] if err else "?")
-        return None, t(note_failure(" ".join(err[-4:])))
-
-    files = [p for p in work_dir.iterdir() if p.is_file()]
-    if not files:
-        shutil.rmtree(work_dir, ignore_errors=True)
-        return None, t("err_nofile")
-    return max(files, key=lambda p: p.stat().st_size), None
+    return await _downloaders._run_ytdlp(args, work_dir, label, url)
 
 
 async def ytdlp_download(url, height, fmt=None):
-    work_dir = Path(WORK_DIR) / ("vbot_" + uuid.uuid4().hex)
-    work_dir.mkdir(parents=True, exist_ok=True)
-    out_template = str(work_dir / "%(id)s.%(ext)s")
-    return await _run_ytdlp(
-        _build_ytdlp_args(url, out_template, fmt or _merge_fmt(height)),
-        work_dir, "%dp" % height, url,
-    )
+    return await _downloaders.ytdlp_download(url, height, fmt)
 
 
 # The video we just sent, kept aside so the separate MP3 can be cut out of it.
@@ -2613,68 +2167,19 @@ _AUDIO_SRC = contextvars.ContextVar("audio_src", default=None)
 
 
 def keep_for_soundtrack(path):
-    """Move the sent file aside instead of deleting it right away.
-
-    TikTok throttles a second extraction of the same post moments later and
-    replies with something yt-dlp cannot parse ("Unexpected response from
-    webpage request"), so the video went through while the separate MP3 failed.
-    ffmpeg on the file we already hold needs no network at all.
-    TikTok притискає повторне видобування того самого поста за кілька секунд і
-    віддає щось, чого yt-dlp не розбирає ("Unexpected response from webpage
-    request"): відео йшло, а окремий MP3 падав. ffmpeg по вже наявному файлу
-    не ходить у мережу взагалі.
-    """
-    if path is None or not audio_too_enabled():
-        return
-    try:
-        keep = Path(WORK_DIR) / ("vbot_snd_" + uuid.uuid4().hex + path.suffix)
-        shutil.move(str(path), str(keep))
-        _AUDIO_SRC.set(keep)
-    except Exception:  # noqa: BLE001
-        logger.info("could not keep the file for the soundtrack")
+    return _downloaders.keep_for_soundtrack(path)
 
 
 async def ffmpeg_extract_mp3(src):
-    """Cut an MP3 out of a local file. Returns the path or None."""
-    await job_stage("processing")
-    out = src.with_name(src.stem + "-audio.mp3")
-    args = ["ffmpeg", "-y", "-loglevel", "error", "-i", str(src), "-vn",
-            "-acodec", "libmp3lame",
-            "-b:a", "%dk" % (_ABR.get() or 192)]
-    title = _TITLE.get()
-    if title:
-        args += ["-metadata", "title=" + title[:120]]
-    args.append(str(out))
-    try:
-        async with managed_process(args, stdout=asyncio.subprocess.DEVNULL,
-                                   stderr=asyncio.subprocess.PIPE) as proc:
-            _, err = await asyncio.wait_for(proc.communicate(), timeout=120)
-        if proc.returncode == 0 and out.exists() and out.stat().st_size > 0:
-            return out
-        logger.info("ffmpeg gave no audio: %s", (err or b"").decode("utf-8", "ignore")[:200])
-    except Exception:  # noqa: BLE001
-        logger.info("ffmpeg audio extraction failed")
-    return None
+    return await _downloaders.ffmpeg_extract_mp3(src)
 
 
 async def ytdlp_audio(url):
-    work_dir = Path(WORK_DIR) / ("vbot_" + uuid.uuid4().hex)
-    work_dir.mkdir(parents=True, exist_ok=True)
-    out_template = str(work_dir / "%(id)s.%(ext)s")
-    return await _run_ytdlp(_build_ytdlp_audio_args(url, out_template), work_dir, "audio", url)
+    return await _downloaders.ytdlp_audio(url)
 
 
 def cleanup(path):
-    if path is None:
-        return
-    try:
-        parent = path.parent
-        if parent.exists() and parent.name.startswith("vbot_"):
-            shutil.rmtree(parent, ignore_errors=True)
-        elif path.exists():
-            path.unlink(missing_ok=True)
-    except Exception:  # noqa: BLE001
-        logger.exception("Cleanup failed for %s", path)
+    return _downloaders.cleanup(path)
 
 
 # ----------------------------------------------------------------------------
@@ -2683,172 +2188,31 @@ def cleanup(path):
 
 
 async def _ffprobe_json(path, entries):
-    cmd = ["ffprobe", "-v", "error", "-show_entries", entries, "-of", "json", str(path)]
-    out, _ = await capture_process(cmd, timeout=30)
-    return json.loads(out or b"{}")
+    return await _downloaders._ffprobe_json(path, entries)
 
 
 async def _count_video_frames(path):
-    """Count decoded video frames (ffprobe -count_frames). -1 = unknown/error."""
-    cmd = ["ffprobe", "-v", "error", "-select_streams", "v:0", "-count_frames",
-           "-show_entries", "stream=nb_read_frames",
-           "-of", "default=nokey=1:noprint_wrappers=1", str(path)]
-    try:
-        out, _ = await capture_process(cmd, timeout=60)
-        txt = (out or b"").decode("utf-8", "ignore").strip()
-        return int(txt) if txt.isdigit() else -1
-    except Exception:  # noqa: BLE001
-        return -1
+    return await _downloaders._count_video_frames(path)
 
 
 async def validate_media(path, deep=None):
-    """Return "ok" (video+audio, decodes clean), "no_audio", or "bad" (corrupt).
-    deep=True forces a full-file decode + strict duration/frame checks — used for
-    Cobalt/third-party items, which are small and prone to truncation."""
-    await job_stage("processing")
-    if deep is None:
-        deep = flag("verify_deep")
-    # A full decode costs roughly real playback time per gigabyte on a desktop
-    # CPU, and it exists to catch truncated third-party files, which are small.
-    # On a 2 GB download it would burn minutes of CPU to confirm something the
-    # cheap checks already established.
-    # Повний декод коштує приблизно стільки ж, скільки триває саме відтворення,
-    # на гігабайт на десктопному процесорі, а потрібен він для обрізаних файлів
-    # від сторонніх сервісів, які маленькі. На завантаженні у 2 ГБ він спалив би
-    # хвилини процесорного часу, підтверджуючи те, що дешеві перевірки вже й так
-    # показали.
-    if deep and VERIFY_DEEP_MAX_SIZE:
-        try:
-            if path.stat().st_size > VERIFY_DEEP_MAX_SIZE:
-                logger.info("Skipping the deep decode of a %d MB file",
-                            path.stat().st_size // 1024 // 1024)
-                deep = False
-        except OSError:
-            pass
-    try:
-        data = await _ffprobe_json(path, "stream=codec_type,duration:format=duration")
-        streams = data.get("streams", [])
-        types = [s.get("codec_type") for s in streams]
-    except Exception:  # noqa: BLE001
-        return "bad"
-    if "video" not in types:
-        return "bad"
-
-    def _f(x):
-        try:
-            return float(x)
-        except (TypeError, ValueError):
-            return None
-    dur = _f((data.get("format", {}) or {}).get("duration"))
-    if dur is None:
-        vs = next((s for s in streams if s.get("codec_type") == "video"), {})
-        dur = _f(vs.get("duration"))
-    if dur is not None and dur < 0.5:
-        logger.warning("Rejecting near-zero duration (%.2fs): %s", dur, path.name)
-        return "bad"
-
-    if verify_media():
-        # deep -> decode the whole file; otherwise a fast tail decode (~3s).
-        if deep:
-            cmd = ["ffmpeg", "-v", "error", "-xerror", "-i", str(path), "-f", "null", "-"]
-        else:
-            cmd = ["ffmpeg", "-v", "error", "-xerror", "-sseof", "-3",
-                   "-i", str(path), "-f", "null", "-"]
-        try:
-            async with managed_process(cmd, stdout=asyncio.subprocess.DEVNULL,
-                                       stderr=asyncio.subprocess.PIPE) as proc:
-                _, err = await asyncio.wait_for(proc.communicate(), timeout=120)
-            if proc.returncode != 0 or (err and err.strip()):
-                logger.warning("Decode errors in %s: %s", path.name, (err or b"")[:150])
-                return "bad"
-        except Exception:  # noqa: BLE001
-            return "bad"
-
-    # Unknown duration on a deep check -> make sure the file actually has frames.
-    if deep and dur is None:
-        nb = await _count_video_frames(path)
-        if 0 <= nb < 3:
-            logger.warning("Rejecting near-empty video (%d frames): %s", nb, path.name)
-            return "bad"
-
-    return "ok" if "audio" in types else "no_audio"
+    return await _downloaders.validate_media(path, deep)
 
 
 async def probe_video(path):
-    """Return (width, height, duration_seconds) or (None, None, None)."""
-    try:
-        data = await _ffprobe_json(path, "stream=width,height:format=duration")
-        stream = next(
-            (s for s in data.get("streams", []) if s.get("width")), {}
-        )
-        dur = data.get("format", {}).get("duration")
-        return stream.get("width"), stream.get("height"), int(float(dur)) if dur else None
-    except Exception:  # noqa: BLE001
-        return None, None, None
+    return await _downloaders.probe_video(path)
 
 
 async def probe_tags(path):
-    """Return (title, artist) from the file's metadata tags."""
-    try:
-        data = await _ffprobe_json(path, "format_tags=title,artist,album")
-        tags = (data.get("format", {}) or {}).get("tags", {}) or {}
-        return tags.get("title"), tags.get("artist")
-    except Exception:  # noqa: BLE001
-        return None, None
+    return await _downloaders.probe_tags(path)
 
 
 async def make_thumbnail(path, tmp_dir):
-    """Extract a JPEG thumbnail (<=320px) for a nicer Telegram preview."""
-    thumb = tmp_dir / "thumb.jpg"
-    cmd = [
-        "ffmpeg", "-y", "-ss", "00:00:01.000", "-i", str(path),
-        "-vframes", "1", "-vf", "scale=320:-2", str(thumb),
-    ]
-    try:
-        await capture_process(cmd, timeout=30)
-        if thumb.exists() and 0 < thumb.stat().st_size <= 200 * 1024:
-            return thumb
-    except Exception:  # noqa: BLE001
-        pass
-    return None
+    return await _downloaders.make_thumbnail(path, tmp_dir)
 
 
 async def send_video_with_meta(message, path):
-    """Send a video with width/height/duration + thumbnail. Returns sent Message."""
-    if flag("thumbnails"):
-        (width, height, duration), thumb = await asyncio.gather(
-            probe_video(path), make_thumbnail(path, path.parent)
-        )
-    else:
-        width, height, duration = await probe_video(path)
-        thumb = None
-    kwargs = {"disable_notification": True, "supports_streaming": True}
-    cap = _TITLE.get()
-    if cap:
-        kwargs["caption"] = cap[:1000]
-    if width:
-        kwargs["width"] = width
-    if height:
-        kwargs["height"] = height
-    if duration:
-        kwargs["duration"] = duration
-    if thumb:
-        kwargs["thumbnail"] = FSInputFile(thumb)
-    async def upload():
-        sent = await message.reply_video(FSInputFile(path), **kwargs)
-        return sent
-    sent = await deliver_file(upload, path, "video")
-    job = _JOB.get()
-    if job is not None:
-        try:
-            job["size"] = path.stat().st_size
-        except Exception:  # noqa: BLE001
-            pass
-        v = getattr(sent, "video", None)
-        if v is not None:
-            th = getattr(v, "thumbnail", None)
-            job["thumb"] = getattr(th, "file_id", None)
-    return sent
+    return await _downloaders.send_video_with_meta(message, path)
 
 
 # ----------------------------------------------------------------------------
@@ -2857,411 +2221,63 @@ async def send_video_with_meta(message, path):
 
 
 async def cobalt_request(url, api_url=None):
-    payload = {"url": url, "videoQuality": str(tunable("max_height")),
-               "filenameStyle": "basic",
-               # Pinned on purpose. "local-processing" means Cobalt hands back
-               # separate streams for us to merge ourselves, which we have no
-               # code for. The default is already "disabled", but stating it
-               # keeps a future change of that default from quietly turning
-               # every download into a response shape we cannot use.
-               # Закріплено свідомо. "local-processing" означає, що Cobalt
-               # віддає окремі доріжки, які треба склеїти самому, а такого коду
-               # в нас немає. Типове значення й так "disabled", але явний запис
-               # убезпечує від того, що зміна цього типового значення тихо
-               # перетворить кожне завантаження на формат, який ми не вміємо.
-               "localProcessing": "disabled"}
-    headers = {"Accept": "application/json", "Content-Type": "application/json"}
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.post(
-                (api_url or COBALT_API_URL).rstrip("/") + "/",
-                json=payload,
-                headers=headers,
-                timeout=aiohttp.ClientTimeout(total=60),
-            ) as resp:
-                return await resp.json()
-    except Exception:  # noqa: BLE001
-        logger.exception("Cobalt request failed")
-        return None
+    return await _downloaders.cobalt_request(url, api_url)
 
 
 async def download_file(url, path):
-    # These links come back from Cobalt and tikwm, i.e. from outside, so they
-    # get the same treatment as a link typed by a stranger.
-    # Ці посилання повертають Cobalt і tikwm, тобто зовнішні сервіси, — тож
-    # ставлення до них таке саме, як до лінка від незнайомця.
-    if not await url_is_safe(url, internal_ok=True):
-        return False
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(url, timeout=aiohttp.ClientTimeout(total=180)) as resp:
-                if resp.status != 200:
-                    return False
-                expected = int(resp.headers.get("Content-Length") or 0)
-                # A server that announces something too large is refused before
-                # a single byte is written.
-                # Сервер, який одразу оголошує завеликий розмір, отримує
-                # відмову ще до першого записаного байта.
-                if expected and expected > MAX_FILE_SIZE:
-                    logger.warning("Refusing %d MB from %s: over the limit",
-                                   expected // 1024 // 1024, url)
-                    return False
-                # And a server that lies about it, or says nothing, is cut off
-                # mid-stream. Checking the size only after the download meant a
-                # single answer could fill the disk before anyone looked.
-                # А сервер, який про це збрехав чи промовчав, обривається під
-                # час читання. Перевірка розміру лише після завантаження
-                # означала, що одна відповідь могла забити диск раніше, ніж
-                # хтось на неї гляне.
-                written = 0
-                with open(path, "wb") as f:
-                    async for chunk in resp.content.iter_chunked(65536):
-                        written += len(chunk)
-                        if written > MAX_FILE_SIZE:
-                            logger.warning("Cut off %s: passed the %d MB limit "
-                                           "mid-stream", url,
-                                           MAX_FILE_SIZE // 1024 // 1024)
-                            return False
-                        f.write(chunk)
-        size = path.stat().st_size if path.exists() else 0
-        if size <= 0:
-            return False
-        if expected and size < expected:
-            logger.warning("Truncated download (%d/%d bytes): %s", size, expected, url)
-            return False
-        return True
-    except Exception:  # noqa: BLE001
-        logger.exception("File download failed: %s", url)
-        return False
+    return await _downloaders.download_file(url, path)
 
 
 def _chunked(seq, n):
-    for i in range(0, len(seq), n):
-        yield seq[i : i + n]
+    return _downloaders._chunked(seq, n)
 
 
 def _is_image_file(path):
-    """Detect an image by magic bytes (JPEG/PNG/GIF/WEBP)."""
-    try:
-        with open(path, "rb") as f:
-            head = f.read(12)
-    except Exception:  # noqa: BLE001
-        return False
-    return (head[:3] == b"\xff\xd8\xff"
-            or head[:8] == b"\x89PNG\r\n\x1a\n"
-            or head[:4] == b"GIF8"
-            or (head[:4] == b"RIFF" and head[8:12] == b"WEBP"))
+    return _downloaders._is_image_file(path)
 
 
-async def send_media(bot, message, items, source, strict=False):
-    """Download `items` [(type, url)] and send them as an album. No audio track."""
-    if not items:
-        return False
-    tmp = Path(WORK_DIR) / ("vbot_" + uuid.uuid4().hex)
-    tmp.mkdir(parents=True, exist_ok=True)
-    try:
-        media = []
-        _vmeta = {}          # id(InputMediaVideo) -> kwargs for a single send
-        skipped_big = 0
-        for idx, (mtype, link) in enumerate(items):
-            if not link:
-                continue
-            path = tmp / ("item_%d" % idx)
-
-            if mtype == "photo":
-                if not await download_file(link, path):
-                    continue
-                if path.stat().st_size > MAX_FILE_SIZE:
-                    skipped_big += 1
-                    continue
-                media.append(InputMediaPhoto(media=FSInputFile(path)))
-                continue
-
-            # Video: download and verify integrity; re-download if corrupt.
-            ok = False
-            for attempt in range(3):
-                if not await download_file(link, path):
-                    continue
-                if path.stat().st_size > MAX_FILE_SIZE:
-                    skipped_big += 1
-                    break
-                if _is_image_file(path):
-                    if strict:
-                        # A video was requested but an image came back — let the
-                        # caller fall back to another engine.
-                        logger.warning("%s returned an image for a video URL: %s", source, link)
-                        _SOFT_REJECT.set(True)
-                        return False
-                    # Instagram photo posts arrive as a "tunnel" — send as photo.
-                    media.append(InputMediaPhoto(media=FSInputFile(path)))
-                    ok = False
-                    break
-                code = await validate_media(path, deep=True)
-                if code == "ok" or (code == "no_audio" and not strict):
-                    ok = True
-                    break
-                if code == "no_audio":
-                    logger.warning("%s returned a silent video, trying another engine: %s",
-                                   source, link)
-                    _SOFT_REJECT.set(True)
-                    return False
-                logger.warning("%s video corrupt, retry %d/3: %s", source, attempt + 1, link)
-            if ok:
-                w, h, dur = await probe_video(path)
-                thumb = await make_thumbnail(path, tmp) if flag("thumbnails") else None
-                vkw = {"supports_streaming": True}
-                if w:
-                    vkw["width"] = w
-                if h:
-                    vkw["height"] = h
-                if dur:
-                    vkw["duration"] = dur
-                if thumb:
-                    vkw["thumbnail"] = FSInputFile(thumb)
-                media.append(InputMediaVideo(media=FSInputFile(path), **vkw))
-                _vmeta[id(media[-1])] = vkw
-
-        if not media:
-            if skipped_big:
-                await message.reply(t("too_big_media", mb=MAX_FILE_SIZE // 1024 // 1024))
-                return True
-            return False
-
-        for group in _chunked(media, 10):
-            await job_stage("sending")
-            if len(group) == 1:
-                one = group[0]
-                if isinstance(one, InputMediaPhoto):
-                    await message.reply_photo(one.media, disable_notification=True)
-                else:
-                    # Telegram needs duration/size to play a video inline —
-                    # without them the message looks like a broken file.
-                    await message.reply_video(one.media, disable_notification=True,
-                                              **_vmeta.get(id(one), {}))
-            else:
-                await message.reply_media_group(group, disable_notification=True)
-
-        logger.info("%s sent %d item(s) for %s", source, len(media), message.chat.id)
-        return True
-    finally:
-        shutil.rmtree(tmp, ignore_errors=True)
+async def send_media(bot, message, items, source, strict=False, video_only=False):
+    return await _downloaders.send_media(bot, message, items, source, strict,
+                                         video_only=video_only)
 
 
 async def ytdlp_photos(url):
-    """Image URLs of a post that carries no video at all. [] if there are none.
-
-    An Instagram photo post — single or a carousel — makes every video engine
-    give up: yt-dlp reports "No video formats found!" and Cobalt answers
-    error.api.fetch.empty. The post is still perfectly readable, it simply has
-    pictures instead of a video, so we ask yt-dlp for the metadata with
-    --ignore-no-formats-error (without it the same error stops the dump too)
-    and take the largest thumbnail of every entry.
-    Фото-пост в Instagram — одиничний чи карусель — валить усі відео-рушії:
-    yt-dlp каже "No video formats found!", Cobalt — error.api.fetch.empty.
-    Пост при цьому цілком читабельний, просто в ньому картинки замість відео,
-    тому просимо метадані з --ignore-no-formats-error (без нього та сама
-    помилка обриває і дамп) і беремо найбільшу мініатюру кожного елемента.
-    """
-    args = ["yt-dlp", "--dump-single-json", "--skip-download", "--no-warnings",
-            "--ignore-no-formats-error", "--yes-playlist"] + common_ytdlp()
-    _with_auth(args, url)
-    args.append(url)
-    try:
-        out, _ = await capture_process(args, timeout=60)
-        data = json.loads((out or b"{}").decode("utf-8", "ignore") or "{}")
-    except Exception:  # noqa: BLE001
-        logger.info("photo lookup failed: %s", url)
-        return []
-
-    return photos_from_dump(data)[:tunable("playlist_max")]
+    return await _downloaders.ytdlp_photos(url)
 
 
-def _best_image(node):
-    """The largest thumbnail of one entry, or its direct image URL."""
-    thumbs = [t for t in (node.get("thumbnails") or []) if t.get("url")]
-    if thumbs:
-        # yt-dlp orders thumbnails worst -> best, but the order is not
-        # guaranteed, so pick by area rather than by position.
-        # yt-dlp вкладає мініатюри від гіршої до кращої, але порядок не
-        # гарантований — тому беремо за площею, а не за позицією.
-        thumbs.sort(key=lambda t: (t.get("width") or 0) * (t.get("height") or 0))
-        return thumbs[-1]["url"]
-    return node.get("display_url") or node.get("thumbnail")
 
 
-def photos_from_dump(data):
-    """Image URLs out of a yt-dlp JSON dump, in the order of the post."""
-    if not isinstance(data, dict):
-        return []
-    entries = data.get("entries")
-    nodes = entries if isinstance(entries, list) and entries else [data]
-    photos = []
-    for node in nodes:
-        if not isinstance(node, dict):
-            continue
-        # An entry that does have formats is a video — it belongs to the video
-        # path, and coming through here it would arrive as a still frame.
-        # Елемент, у якого формати є, — це відео: воно належить відео-шляху,
-        # а через цей шлях приїхало б стоп-кадром.
-        if node.get("formats") or str(node.get("url") or "").endswith(".mp4"):
-            continue
-        link = _best_image(node)
-        if link and link not in photos:
-            photos.append(link)
-    return photos
 
 
 _title_cache = {}
 
 
 async def fetch_title(url):
-    """Ask yt-dlp for the title only (no download). Returns None on failure."""
-    try:
-        session_key = cookie_fingerprint(Path(COOKIES_FILE).read_text(encoding="utf-8")) if cookies_ready() else ""
-    except OSError:
-        session_key = ""
-    key = (url, session_key)
-    cached = _title_cache.get(key)
-    if cached and cached[0] > time.monotonic():
-        return cached[1]
-    args = ["yt-dlp", "--no-playlist", "--skip-download", "--no-warnings",
-            "--print", "%(title)s"] + common_ytdlp()
-    _with_auth(args, url)
-    args.append(url)
-    try:
-        out, _ = await capture_process(args, timeout=45)
-        title = (out or b"").decode("utf-8", "ignore").strip().splitlines()
-        title = title[0].strip() if title else ""
-        if title and title.upper() != "NA":
-            if len(_title_cache) >= 256:
-                _title_cache.pop(next(iter(_title_cache)))
-            _title_cache[key] = (time.monotonic() + 300, title[:200])
-            return title[:200]
-    except Exception:  # noqa: BLE001
-        logger.info("title lookup failed: %s", url)
-    return None
+    return await _downloaders.fetch_title(url)
 
 
 def want_title(message):
-    mode = titles_mode()
-    if mode == "off":
-        return False
-    if mode == "all":
-        return True
-    return getattr(getattr(message, "chat", None), "type", None) == ChatType.PRIVATE
+    return _downloaders.want_title(message)
 
 
 async def resolve_track_title(url):
-    """Read the PUBLIC title/artist of a Spotify/Deezer track via oEmbed.
-    No login, no DRM — we only learn what the song is called."""
-    plat = _platform(url)
-    api = None
-    if plat == "spotify":
-        api = "https://open.spotify.com/oembed?url=" + url
-    elif plat == "deezer":
-        api = "https://api.deezer.com/oembed?url=" + url
-    if not api:
-        return None
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(api, headers={"User-Agent": USER_AGENT},
-                                   timeout=aiohttp.ClientTimeout(total=20)) as resp:
-                if resp.status != 200:
-                    logger.info("oEmbed HTTP %s for %s", resp.status, url)
-                    return None
-                data = await resp.json(content_type=None)
-    except Exception:  # noqa: BLE001
-        logger.warning("oEmbed lookup failed for %s", url)
-        return None
-    title = (data or {}).get("title")
-    if not title:
-        return None
-    author = (data or {}).get("author_name") or ""
-    query = ("%s %s" % (title, author)).strip()
-    logger.info("Resolved track: %s", query)
-    return query
+    return await _downloaders.resolve_track_title(url)
 
 
 async def handle_cobalt(bot, message, url, api_url=None, strict=False, retries=None):
-    """Try Cobalt; on a broken/empty answer retry the same request after a pause
-    (Instagram frequently serves a good file a few seconds later)."""
-    attempts = max(1, (tunable("cobalt_retries") if retries is None else retries))
-    for attempt in range(attempts):
-        if await _cobalt_once(bot, message, url, api_url, strict):
-            return True
-        if attempt + 1 < attempts:
-            logger.info("Cobalt attempt %d/%d failed, retrying in %.1fs: %s",
-                        attempt + 1, attempts, tunable("cobalt_retry_delay"), url)
-            await asyncio.sleep(tunable("cobalt_retry_delay"))
-    return False
+    return await _downloaders.handle_cobalt(bot, message, url, api_url, strict, retries)
 
 
 async def _cobalt_once(bot, message, url, api_url=None, strict=False):
-    data = await cobalt_request(url, api_url)
-    if not data or data.get("status") == "error":
-        code = ""
-        if data and isinstance(data.get("error"), dict):
-            code = data["error"].get("code", "")
-        logger.warning("Cobalt error for %s: %s", url, code or "no response")
-        return False
-
-    status = data.get("status")
-    logger.info("Cobalt status=%s for %s", status, url)
-    items = []
-    if status == "picker":
-        for it in data.get("picker", []):
-            items.append((it.get("type", "photo"), it.get("url")))
-    elif status in ("tunnel", "redirect"):
-        items.append(("video", data.get("url")))
-    elif status == "local-processing":
-        # Only reachable if the instance sets FORCE_LOCAL_PROCESSING=always,
-        # since we ask for it to be disabled. Say so plainly instead of
-        # reporting an unknown status nobody can act on.
-        # Дістатись сюди можна лише якщо інстанс має FORCE_LOCAL_PROCESSING=always,
-        # бо ми просимо його вимкнути. Кажемо це прямо, а не звітуємо про
-        # невідомий статус, з яким нічого не зробиш.
-        logger.warning(
-            "Cobalt returned local-processing for %s: the instance forces "
-            "on-device merging (FORCE_LOCAL_PROCESSING). Set it to 'never'.", url)
-        return False
-    else:
-        logger.warning("Cobalt unsupported status=%s for %s", status, url)
-        return False
-    return await send_media(bot, message, items, "Cobalt",
-                            strict=strict and _expects_video(url))
+    return await _downloaders._cobalt_once(bot, message, url, api_url, strict)
 
 
 async def tikwm_request(url):
-    try:
-        async with aiohttp.ClientSession() as session:
-            async with session.get(
-                TIKWM_API,
-                params={"url": url, "hd": "1"},
-                headers={"User-Agent": USER_AGENT},
-                timeout=aiohttp.ClientTimeout(total=30),
-            ) as resp:
-                if resp.status != 200:
-                    return None
-                data = await resp.json(content_type=None)
-                if not isinstance(data, dict) or data.get("code") != 0:
-                    logger.warning("tikwm code=%s msg=%s", (data or {}).get("code"), (data or {}).get("msg"))
-                    return None
-                return data
-    except Exception:  # noqa: BLE001
-        logger.exception("tikwm request failed")
-        return None
+    return await _downloaders.tikwm_request(url)
 
 
 async def handle_tikwm(bot, message, url):
-    data = await tikwm_request(url)
-    if not data:
-        return False
-    d = data.get("data") or {}
-    images = d.get("images") or []
-    if not images:
-        return False
-    items = [("photo", u) for u in images]
-    return await send_media(bot, message, items, "tikwm")
+    return await _downloaders.handle_tikwm(bot, message, url)
 
 
 # ----------------------------------------------------------------------------
@@ -3270,172 +2286,15 @@ async def handle_tikwm(bot, message, url):
 
 
 async def try_ytdlp_send(bot, message, dl_url, ladder, prefer_merge, allow_silent=True):
-    """
-    Download a video, VERIFY it plays (video+audio, not corrupt), and send it.
-    Re-downloads (different format / lower quality) if the file is broken or
-    silent — better slow than a broken file. Never sends a corrupt file.
-
-    Returns (status, sent_message): status in
-    {'sent', 'sent_silent', 'toobig', 'fail'}.
-    """
-    video = None
-    best_effort = None  # plays fine but has no audio (maybe a genuinely silent clip)
-    saw_toobig = False
-    try:
-        fmt_order = (
-            (_merge_fmt, _combined_fmt) if prefer_merge else (_combined_fmt, _merge_fmt)
-        )
-        for height in ladder:
-            for fmt in (fn(height) for fn in fmt_order):
-                f, error = await ytdlp_download(dl_url, height, fmt)
-                if error and _FAIL_REASON.get() == "err_network":
-                    await asyncio.sleep(min(3, tunable("job_retry_delay")))
-                    f, error = await ytdlp_download(dl_url, height, fmt)
-                    if error:
-                        return "fail", None
-                if error:
-                    if _FAIL_REASON.get() in {"err_private", "err_age", "err_geo", "err_gone", "err_rate"}:
-                        return "fail", None  # Lower resolution cannot grant access.
-                    if _FAIL_REASON.get() == "no_space":
-                        # Stepping down here is worse than failing. The disk is
-                        # full, so every lower rung fails the same way — except
-                        # eventually one is small enough to fit, and the user
-                        # silently receives 480p of the 4K video they asked
-                        # for, with the bot having reported 4K a moment before.
-                        # Спускатись тут гірше, ніж впасти. Диск повний, тож
-                        # кожна нижча сходинка падає так само — доки якась не
-                        # виявиться достатньо малою, і користувач мовчки
-                        # отримує 480p замість 4K, про які бот щойно звітував.
-                        logger.error("Out of space in %s — stopping instead of "
-                                     "quietly stepping down the ladder", WORK_DIR)
-                        return "fail", None
-                    break  # download failed at this height -> try next (lower) one
-                if f.stat().st_size > MAX_FILE_SIZE:
-                    cleanup(f)
-                    saw_toobig = True
-                    break  # too big -> try next (lower) height
-                code = await validate_media(f)
-                if code == "ok":
-                    video = f
-                    sent = await send_video_with_meta(message, video)
-                    logger.info("Sent %s (%dp)", dl_url, height)
-                    return "sent", sent
-                if code == "no_audio":
-                    if best_effort is None:
-                        best_effort = f  # keep one playable copy as a last resort
-                    else:
-                        cleanup(f)
-                    continue  # try the combined format (usually restores audio)
-                # code == "bad" -> corrupt/truncated, discard and retry
-                logger.warning("Corrupt/incomplete download, retrying: %s", dl_url)
-                cleanup(f)
-
-        # Nothing came back fully valid.
-        if best_effort is not None and not allow_silent:
-            # Другий рушій ще може дати відео зі звуком — не шлемо німе.
-            logger.info("Silent result held back, another engine may do better: %s", dl_url)
-            _SOFT_REJECT.set(True)
-            return "fail", None
-        if best_effort is not None:
-            video = best_effort
-            best_effort = None
-            sent = await send_video_with_meta(message, video)
-            logger.info("Sent best-effort (no audio) %s", dl_url)
-            return "sent_silent", sent
-        if saw_toobig:
-            await message.reply(t("too_big_video", mb=MAX_FILE_SIZE // 1024 // 1024))
-            return "toobig", None
-        return "fail", None
-    finally:
-        keep_for_soundtrack(video)
-        cleanup(video)
-        cleanup(best_effort)
+    return await _downloaders.try_ytdlp_send(bot, message, dl_url, ladder, prefer_merge, allow_silent)
 
 
 async def try_ytdlp_audio(bot, message, url):
-    """Extract MP3 and send it named after the source. Returns (status, sent_msg)."""
-    audio_path = None
-    local_src = _AUDIO_SRC.get()
-    _AUDIO_SRC.set(None)
-    try:
-        # Prefer the file we already downloaded — no second request, so no
-        # throttling and no repeated extraction failure.
-        # Спершу — файл, який уже завантажили: жодного другого запиту, отже
-        # ні притискання, ні повторного падіння видобування.
-        if local_src is not None and local_src.exists():
-            audio_path = await ffmpeg_extract_mp3(local_src)
-        if audio_path is None:
-            audio_path, error = await ytdlp_audio(url)
-            if error:
-                return "fail", None
-        if audio_path.stat().st_size > MAX_FILE_SIZE:
-            await message.reply(t("too_big_audio", mb=MAX_FILE_SIZE // 1024 // 1024))
-            return "toobig", None
-        title, artist = await probe_tags(audio_path)
-        fname = ((title or "").strip()[:120] or "audio") + ".mp3"
-        async def upload():
-            return await message.reply_audio(
-                FSInputFile(audio_path, filename=fname), title=title,
-                performer=artist, disable_notification=True)
-        sent = await deliver_file(upload, audio_path, "audio")
-        job = _JOB.get()
-        if job is not None:
-            try:
-                job["size"] = audio_path.stat().st_size
-            except Exception:  # noqa: BLE001
-                pass
-            a = getattr(sent, "audio", None)
-            th = getattr(a, "thumbnail", None) if a is not None else None
-            job["thumb"] = getattr(th, "file_id", None) if th is not None else None
-        logger.info("Sent audio '%s' for %s", title or "?", url)
-        return "sent", sent
-    finally:
-        cleanup(audio_path)
-        cleanup(local_src)
+    return await _downloaders.try_ytdlp_audio(bot, message, url)
 
 
-async def _video_with_cache(bot, message, cache_url, dl_url, ladder, prefer_merge,
-                            allow_silent=True):
-    """Video via cache/yt-dlp. Returns a status string
-    ('sent'/'sent_silent'/'toobig'/'fail'). Only valid videos are cached."""
-    async def from_cache():
-        c = cache_get(cache_url, False)
-        if not c:
-            return None
-        try:
-            await job_stage("sending")
-            await message.reply_video(c["file_id"], disable_notification=True)
-            logger.info("cache hit (video) %s", cache_url)
-            return "sent"
-        except TelegramBadRequest:
-            cache_del(cache_url, False)
-            await job_stage("queued")
-        return None
-
-    async def download():
-        status, sent = await try_ytdlp_send(bot, message, dl_url, ladder, prefer_merge,
-                                            allow_silent=allow_silent)
-        if status == "sent" and sent and sent.video:
-            cache_set(cache_url, False, "video", sent.video.file_id)
-        return status
-
-    hit = await from_cache()
-    if hit:
-        return hit
-    if not cache_enabled():
-        # Nothing to share afterwards: making the second request wait for the
-        # first would only delay a download it still has to do itself.
-        # Ділитись потім нічим: змусити другий запит чекати на перший означало б
-        # лише відкласти завантаження, яке він усе одно виконає сам.
-        return await download()
-
-    # Two people posting the same link at the same time used to download it
-    # twice, in parallel, and store the same file twice over.
-    # Двоє, що кинули однакове посилання одночасно, качали його двічі
-    # паралельно й двічі зберігали той самий файл.
-    async with _inflight_lock(_ckey(cache_url, False)):
-        hit = await from_cache()        # the first one may have just filled it
-        return hit or await download()
+async def _video_with_cache(bot, message, cache_url, dl_url, ladder, prefer_merge, allow_silent=True):
+    return await _downloaders._video_with_cache(bot, message, cache_url, dl_url, ladder, prefer_merge, allow_silent)
 
 
 # ----------------------------------------------------------------------------
@@ -3445,6 +2304,9 @@ async def _video_with_cache(bot, message, cache_url, dl_url, ladder, prefer_merg
 
 async def process_url(bot, message, url, is_private, want_audio, via="chat", trim=None,
                       quality=None, abr=None, job=None):
+    if _restoring:
+        await message.reply(t("queue_full"))
+        return "fail", _source_label(url, _platform(url), want_audio)
     if job is None:
         uid = getattr(getattr(message, "from_user", None), "id", message.chat.id)
         active = [j for j in _progress.values()
@@ -3458,7 +2320,7 @@ async def process_url(bot, message, url, is_private, want_audio, via="chat", tri
     job.update(url=url, via=via, trim=trim, quality=quality, abr=abr)
     try:
         await save_job(job)
-        task = spawn(_execute_job(bot, message, url, is_private, want_audio,
+        task = spawn(dispatch_job(bot, message, url, is_private, want_audio,
                                   via, trim, quality, abr, job))
         _job_tasks[job["id"]] = task
         return await asyncio.shield(task)
@@ -3471,6 +2333,7 @@ async def process_url(bot, message, url, is_private, want_audio, via="chat", tri
     finally:
         _job_tasks.pop(job["id"], None)
         if job["status"] not in {"done", "error", "cancelled", "interrupted", "toobig"}:
+            job["interrupted_stage"] = job["status"]
             _finish_job(job, "cancelled" if job.get("cancel_requested") else "interrupted")
         await save_job(job)
 
@@ -3547,6 +2410,7 @@ async def _execute_job(bot, message, url, is_private, want_audio, via, trim,
     except asyncio.CancelledError:
         if job["status"] == "sending":
             job["delivery_uncertain"] = True
+        job["interrupted_stage"] = job["status"]
         status = "cancelled" if job.get("cancel_requested") else "interrupted"
         return status, source
     except Exception:  # noqa: BLE001
@@ -3572,7 +2436,19 @@ async def _execute_job(bot, message, url, is_private, want_audio, via, trim,
     return status, source
 
 
+def engine_registry():
+    async def secondary(bot, message, url, strict=False):
+        return await handle_cobalt(bot, message, url, COBALT_FALLBACK_URL, strict=strict)
+    return EngineRegistry([
+        YtdlpEngine(_video_with_cache, try_ytdlp_audio, try_ytdlp_send),
+        CobaltEngine(handle_cobalt, cobalt_on),
+        TikwmEngine(handle_tikwm),
+        CobaltEngine(secondary, lambda: bool(COBALT_FALLBACK_URL), name="cobalt_secondary"),
+    ])
+
+
 async def _do_process(bot, message, url, is_private, want_audio, plat, source):
+    registry = engine_registry()
     if (_JOB.get() or {}).get("retained_from"):
         return await send_retained(message, _JOB.get()["retained_from"]), source
     story = _is_instagram_story(url)
@@ -3603,7 +2479,8 @@ async def _do_process(bot, message, url, is_private, want_audio, plat, source):
                 except TelegramBadRequest:
                     cache_del(url, True)
                     await job_stage("queued")
-            status, sent = await try_ytdlp_audio(bot, message, url)
+            result = await registry.run("ytdlp", EngineRequest(bot, message, url, audio=True))
+            status, sent = result.status, result.sent_message
             if status == "sent" and sent and sent.audio:
                 cache_set(url, True, "audio", sent.audio.file_id)
             elif status == "fail":
@@ -3637,14 +2514,15 @@ async def _do_process(bot, message, url, is_private, want_audio, plat, source):
                 source = "tiktok_carousel"
                 if flag("eng_tikwm"):
                     logger.info("TikTok carousel -> tikwm: %s", canon)
-                    if await handle_tikwm(bot, message, canon):
+                    if (await registry.run("tikwm", EngineRequest(bot, message, canon, strict=False))).delivered:
                         return "sent", source
                     logger.info("tikwm failed -> fallback Cobalt")
-                if cobalt_on() and await handle_cobalt(bot, message, canon):
+                if (await registry.run("cobalt", EngineRequest(bot, message, canon, strict=False))).delivered:
                     return "sent", source
-                st, _ = await try_ytdlp_send(
-                    bot, message, canon.replace("/photo/", "/video/"), ladder, prefer_merge
-                )
+                result = await registry.run("ytdlp", EngineRequest(
+                    bot, message, canon.replace("/photo/", "/video/"), False,
+                    tuple(ladder), prefer_merge, use_cache=False))
+                st = result.status
                 if st in ("sent", "sent_silent", "toobig"):
                     return st, source
                 await message.reply(t("cant_carousel"))
@@ -3660,8 +2538,8 @@ async def _do_process(bot, message, url, is_private, want_audio, plat, source):
                 _AUDIO_SRC.set(None)
                 return
             try:
-                st_a, sent_a = await try_ytdlp_audio(bot, message, dl_url)
-                if st_a == "sent":
+                audio_result = await registry.run("ytdlp", EngineRequest(bot, message, dl_url, audio=True))
+                if audio_result.delivered:
                     logger.info("Soundtrack sent separately: %s", dl_url)
             except Exception:  # noqa: BLE001
                 logger.info("soundtrack extraction failed: %s", dl_url)
@@ -3669,8 +2547,9 @@ async def _do_process(bot, message, url, is_private, want_audio, plat, source):
         if story:
             # Cobalt rejects /stories/ outright. Keep story access failures out
             # of the shared Instagram circuit breaker: Reels may still work.
-            st = await _video_with_cache(bot, message, dl_url, dl_url, ladder,
-                                         prefer_merge, allow_silent=True)
+            result = await registry.run("ytdlp", EngineRequest(
+                bot, message, dl_url, False, tuple(ladder), prefer_merge))
+            st = result.status
             if st in ("sent", "sent_silent"):
                 await _maybe_soundtrack()
             elif st == "fail":
@@ -3701,32 +2580,21 @@ async def _do_process(bot, message, url, is_private, want_audio, plat, source):
                         job["engine_version"] = installed_version("yt-dlp")
                     else:
                         job.pop("engine_version", None)
-                if eng == "cobalt":
-                    if cobalt_on() and await handle_cobalt(bot, message, dl_url,
-                                                            strict=strict):
-                        engine_result(plat, eng, True)
-                        logger.info("Sent via Cobalt%s: %s",
-                                    " (strict)" if strict else "", dl_url)
+                result = await registry.run(eng, EngineRequest(
+                    bot, message, dl_url, strict, tuple(ladder), prefer_merge))
+                if result.terminal:
+                    engine_result(plat, eng, True)
+                    if result.delivered:
                         await _maybe_soundtrack()
-                        return "sent", source
+                    return result.status, source
+                if (result.status != "unavailable" and _FAIL_REASON.get() not in
+                        {"err_private", "err_age", "err_geo", "err_gone", "no_space"}):
                     engine_result(plat, eng, False)
-                elif eng == "ytdlp":
-                    logger.info("Video -> yt-dlp%s: %s",
-                                " (strict)" if strict else "", dl_url)
-                    st = await _video_with_cache(bot, message, dl_url, dl_url, ladder,
-                                                 prefer_merge, allow_silent=not strict)
-                    if st in ("sent", "sent_silent", "toobig"):
-                        engine_result(plat, eng, True)
-                        if st != "toobig":
-                            await _maybe_soundtrack()
-                        return st, source
-                    if _FAIL_REASON.get() not in {"err_private", "err_age", "err_geo", "err_gone", "no_space"}:
-                        engine_result(plat, eng, False)
         reason = _FAIL_REASON.get() or (_JOB.get() or {}).get("failure_reason")
         if reason in {"err_private", "err_age", "err_geo", "err_gone", "no_space", "err_rate"}:
             await message.reply(t(reason))
             return "fail", source
-        if COBALT_FALLBACK_URL and await handle_cobalt(bot, message, dl_url, COBALT_FALLBACK_URL):
+        if (await registry.run("cobalt_secondary", EngineRequest(bot, message, dl_url, strict=False))).delivered:
             logger.info("Sent via secondary Cobalt: %s", dl_url)
             return "sent", source
         # Last resort: the post may simply have no video in it. Photo posts and
@@ -3735,7 +2603,11 @@ async def _do_process(bot, message, url, is_private, want_audio, plat, source):
         # Остання спроба: у пості може просто не бути відео. Фото-пости й фото-
         # каруселі валять усі рушії вище з "No video formats found", і це схоже
         # на поломку, хоча пост цілий — там картинки.
-        photos = await ytdlp_photos(dl_url)
+        # Never for a reel/short/video link: when every engine failed there, the
+        # only "photo" left is the cover frame, and sending it looks like success.
+        # Ніколи для рілса/шортса/відео: коли там упали всі рушії, єдине «фото»,
+        # що лишилось, — обкладинка, а її відправка виглядає як успіх.
+        photos = [] if _expects_video(dl_url) else await ytdlp_photos(dl_url)
         if photos:
             logger.info("No video, sending %d photo(s): %s", len(photos), dl_url)
             if await send_media(bot, message, [("photo", p) for p in photos],
@@ -3964,6 +2836,55 @@ async def check_updates(bot):
     return "\n".join(lines)
 
 
+
+
+_cookie_health = {}
+_cookie_health_lock = asyncio.Lock()
+
+
+
+
+async def check_cookie_authentication():
+    """Explicit admin check; fixed origin, no redirects, no credentials in logs."""
+    async with _cookie_health_lock:
+        if not cookies_ready():
+            return {"authentication": "absent"}
+        text = Path(COOKIES_FILE).read_text(encoding="utf-8")
+        fingerprint = cookie_fingerprint(text)
+        previous = _cookie_health.get(fingerprint)
+        if previous and time.time() - previous["checked_at"] < 900:
+            return previous
+        jar = MozillaCookieJar()
+        try:
+            jar._really_load(io.StringIO(text), "cookies", True, True)
+        except (LoadError, ValueError):
+            return {"authentication": "invalid_file"}
+        cookies = {c.name: c.value for c in jar
+                   if (c.domain.lstrip(".") == "instagram.com" or
+                       c.domain.lstrip(".") == "www.instagram.com")
+                   and (not c.expires or c.expires > time.time())}
+        state = "unsupported"
+        if cookies.get("sessionid"):
+            try:
+                async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as session:
+                    async with session.get("https://www.instagram.com/graphql/query/",
+                            params={"query_hash": "d6f4427fbe92d846298cf93df0b937d3", "variables": "{}"},
+                            headers={"User-Agent": USER_AGENT}, cookies=cookies,
+                            allow_redirects=False) as response:
+                        raw = await response.content.read(65537)
+                        try:
+                            data = json.loads(raw) if len(raw) <= 65536 else None
+                        except (ValueError, UnicodeError):
+                            data = None
+                        state = classify_instagram_session(response.status, data)
+            except Exception:
+                state = "unknown"
+        result = {"service": "instagram", "authentication": state, "checked_at": int(time.time())}
+        _cookie_health.clear()
+        _cookie_health[fingerprint] = result
+        return result
+
+
 def cookies_status():
     """Summary for the panel: present / days left / which keys / state."""
     if not cookies_ready():
@@ -3975,6 +2896,14 @@ def cookies_status():
         return {"present": False}
     if not ok:
         return {"present": False}
+    try:
+        row = db_conn().execute(
+            "SELECT uploaded_at FROM cookie_metadata WHERE fingerprint=?",
+            (cookie_fingerprint(text),)).fetchone() if not LITE else None
+        updated = row[0] if row else None
+    except Exception:  # noqa: BLE001
+        updated = None
+    info = cookie_lifetime(info, updated)
     days = info.get("days")
     warn = tunable("cookies_warn_days")
     if days is None:
@@ -3985,13 +2914,6 @@ def cookies_status():
         state = "soon"
     else:
         state = "ok"
-    try:
-        row = db_conn().execute(
-            "SELECT uploaded_at FROM cookie_metadata WHERE fingerprint=?",
-            (cookie_fingerprint(text),)).fetchone() if not LITE else None
-        updated = row[0] if row else None
-    except Exception:  # noqa: BLE001
-        updated = None
     return {
         "present": True,
         "days": days,
@@ -4005,9 +2927,17 @@ def cookies_status():
         "authentication": "unverified",
         "expiry_is_estimate": True,
         "expires": info.get("expires"),
+        "file_expires": info.get("file_expires"),
+        "expiry_basis": info.get("expiry_basis"),
         "expires_key": info.get("expires_key"),
         "services": info.get("services", {}),
+        "health_check": _cookie_health.get(cookie_fingerprint(text)),
     }
+
+
+def cookie_days_display():
+    days = cookies_status().get("days")
+    return days if days is not None else "?"
 
 
 async def check_cookies_expiry(bot):
@@ -4027,7 +2957,7 @@ async def check_cookies_expiry(bot):
         return None
     if not ok:
         return None
-    days = info.get("days")
+    days = cookies_status().get("days")
     if days is None:
         return t("rep_ck_forever")
 
@@ -4086,567 +3016,15 @@ async def update_checker_loop(bot):
 
 
 def verify_webapp_init_data(init_data, bot_token):
-    """Verify Telegram WebApp initData signature. Returns the user dict or None."""
-    try:
-        pairs = dict(parse_qsl(init_data, keep_blank_values=True))
-        received = pairs.pop("hash", "")
-        if not received:
-            return None
-        check = "\n".join("%s=%s" % (k, pairs[k]) for k in sorted(pairs))
-        secret = hmac.new(b"WebAppData", bot_token.encode(), hashlib.sha256).digest()
-        calc = hmac.new(secret, check.encode(), hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(calc, received):
-            return None
-        if WEBAPP_AUTH_TTL > 0:
-            auth_date = int(pairs.get("auth_date", "0") or 0)
-            if not auth_date or (time.time() - auth_date) > WEBAPP_AUTH_TTL:
-                return None
-        return json.loads(pairs["user"]) if pairs.get("user") else {}
-    except Exception:  # noqa: BLE001
-        return None
+    return verify_init_data(init_data, bot_token, WEBAPP_AUTH_TTL)
 
 
-class _Chat:
-    def __init__(self, chat_id):
-        self.id = chat_id
-        self.type = ChatType.PRIVATE
 
 
-class ChatTarget:
-    """Message-like adapter so the download pipeline can send to a chat_id the
-    same way it replies to an incoming Message."""
-
-    def __init__(self, bot, chat_id):
-        self._bot = bot
-        self.chat = _Chat(chat_id)
-        self.from_user = None
-
-    async def reply(self, text, **kw):
-        return await self._bot.send_message(self.chat.id, text, **kw)
-
-    async def reply_video(self, video, **kw):
-        return await self._bot.send_video(self.chat.id, video, **kw)
-
-    async def reply_audio(self, audio, **kw):
-        return await self._bot.send_audio(self.chat.id, audio, **kw)
-
-    async def reply_document(self, document, **kw):
-        return await self._bot.send_document(self.chat.id, document, **kw)
-
-    async def reply_photo(self, photo, **kw):
-        return await self._bot.send_photo(self.chat.id, photo, **kw)
-
-    async def reply_media_group(self, media, **kw):
-        return await self._bot.send_media_group(self.chat.id, media, **kw)
 
 
 async def start_web_server(bot):
-    async def health(_request):
-        # A bot that cannot read its own database is not healthy, and saying
-        # "ok" here is what let a broken one keep running unnoticed.
-        # Бот, який не може прочитати власну базу, не здоровий, а відповідь
-        # "ok" саме й дозволяла зламаному працювати непоміченим.
-        if not _db_healthy:
-            return web.json_response({"status": "degraded", "db": "unreadable"},
-                                     status=503)
-        return web.json_response({"status": "ok"})
-
-    async def serve_index(_request):
-        try:
-            with open(INDEX_HTML_PATH, "r", encoding="utf-8") as f:
-                return web.Response(text=f.read(), content_type="text/html")
-        except Exception:  # noqa: BLE001
-            return web.Response(status=404, text="Mini App not available")
-
-    def _is_admin_user(user):
-        return bool(user and ADMIN_ID and int(user.get("id", 0)) == ADMIN_ID)
-
-    async def api_download(request):
-        try:
-            body = DownloadRequest.model_validate(await request.json()).model_dump()
-        except Exception:  # noqa: BLE001
-            return web.json_response({"ok": False, "error": "bad_request"}, status=400)
-        user = verify_webapp_init_data(body.get("initData", ""), BOT_TOKEN)
-        if not user or not user.get("id"):
-            return web.json_response({"ok": False, "error": "auth_failed"}, status=403)
-        uid = int(user["id"])
-        level = resolve_access(uid, user.get("username"), uid, False)
-        if level == "none":
-            return web.json_response({"ok": False, "error": "no_access"}, status=403)
-        urls = extract_urls(body.get("url", ""))
-        if not urls:
-            return web.json_response({"ok": False, "error": "no_link"}, status=400)
-        is_extended = level in ("extended", "admin")
-        base_audio = is_extended and body.get("mode") == "audio"
-        try:
-            q = int(body.get("quality") or 0) or None
-        except (TypeError, ValueError):
-            q = None
-        try:
-            abr = int(body.get("abr") or 0) or None
-        except (TypeError, ValueError):
-            abr = None
-        urls = [u for u in urls if is_extended or not _needs_extended(u)]
-        if not urls:
-            return web.json_response({"ok": False, "error": "need_extended"}, status=403)
-        urls = await expand_targets(urls, is_extended)
-        if not urls:
-            return web.json_response({"ok": False, "error": "need_extended"}, status=403)
-        urls = urls[:tunable("max_links")]
-        trim = _extract_trim(body.get("url", ""), extract_urls(body.get("url", "")))
-        target = ChatTarget(bot, uid)
-        active = [j for j in _progress.values()
-                  if j["status"] not in {"done", "error", "cancelled", "interrupted", "toobig"}]
-        if (len(active) + len(urls) > RUNTIME.queue_limit or
-                sum(j["user_id"] == uid for j in active) + len(urls) > RUNTIME.user_queue_limit):
-            return web.json_response({"ok": False, "error": "queue_full"}, status=429)
-        jobs = []
-        for u in urls:
-            audio = _is_youtube_music(u) or base_audio
-            job = _new_job(target, _source_label(u, _platform(u), audio),
-                           "audio" if audio else "video")
-            job.update(url=u, via="miniapp", trim=trim, quality=q, abr=abr)
-            jobs.append(job)
-        try:
-            await save_jobs(jobs)
-        except Exception:
-            for job in jobs:
-                _progress.pop(job["id"], None)
-            logger.exception("Could not persist submitted batch")
-            return web.json_response({"ok": False, "error": "storage_unavailable"}, status=503)
-        for job in jobs:
-            spawn(process_url(
-                bot, target, job["url"], is_extended,
-                job["mode"] == "audio", "miniapp", trim=trim, quality=q, abr=abr, job=job))
-        logger.info("Mini App job from user %s (level=%s): %d link(s)", uid, level, len(urls))
-        return web.json_response({"ok": True, "queued": len(urls), "job_ids": [j["id"] for j in jobs]})
-
-    async def api_history(request):
-        user = verify_webapp_init_data(request.headers.get("X-Telegram-Init-Data", ""), BOT_TOKEN)
-        if not user or not user.get("id"):
-            return web.json_response({"ok": False, "error": "forbidden"}, status=403)
-        uid = int(user["id"])
-        if resolve_access(uid, user.get("username"), uid, False) == "none":
-            return web.json_response({"ok": False, "error": "forbidden"}, status=403)
-        try:
-            before = float(request.query["before"]) if "before" in request.query else None
-            before_id = request.query.get("before_id")
-            if before_id is not None and (before is None or not re.fullmatch(r"[0-9a-f]{12}", before_id)):
-                raise ValueError("invalid cursor id")
-            limit = int(request.query.get("limit", 50))
-            if before is not None and not (0 < before < 1e12):
-                raise ValueError("invalid cursor")
-        except ValueError:
-            return web.json_response({"ok": False, "error": "bad_request"}, status=400)
-        jobs = await job_history(uid, _is_admin_user(user), limit, before,
-                                 request.query.get("status"), request.query.get("q", "")[:200], before_id)
-        return web.json_response({"ok": True, "jobs": jobs,
-                                  "next_before": jobs[-1]["ts"] if jobs else None,
-                                  "next_before_id": jobs[-1]["id"] if jobs else None})
-
-    async def api_cancel(request):
-        user = verify_webapp_init_data(request.headers.get("X-Telegram-Init-Data", ""), BOT_TOKEN)
-        if not user or not user.get("id"):
-            return web.json_response({"ok": False, "error": "forbidden"}, status=403)
-        job = _progress.get(request.match_info["job_id"])
-        uid = int(user["id"])
-        if not job or not (_is_admin_user(user) or
-                          (job["user_id"] == uid and job["chat_id"] == uid)):
-            return web.json_response({"ok": False, "error": "not_found"}, status=404)
-        if resolve_access(uid, user.get("username"), uid, False) == "none":
-            return web.json_response({"ok": False, "error": "forbidden"}, status=403)
-        task = _job_tasks.get(job["id"])
-        if task is None or task.done():
-            return web.json_response({"ok": False, "error": "not_running"}, status=409)
-        job["cancel_requested"] = True
-        task.cancel()
-        return web.json_response({"ok": True, "id": job["id"]}, status=202)
-
-    async def api_retry(request):
-        user = verify_webapp_init_data(request.headers.get("X-Telegram-Init-Data", ""), BOT_TOKEN)
-        if not user or not user.get("id"):
-            return web.json_response({"ok": False, "error": "forbidden"}, status=403)
-        uid = int(user["id"])
-        level = resolve_access(uid, user.get("username"), uid, False)
-        if level == "none":
-            return web.json_response({"ok": False, "error": "forbidden"}, status=403)
-        async with aiosqlite.connect(STATS_DB, timeout=10) as con:
-            cursor = await con.execute("SELECT payload FROM jobs WHERE id=? AND user_id=? AND chat_id=?",
-                                       (request.match_info["job_id"], uid, uid))
-            row = await cursor.fetchone()
-        if not row:
-            return web.json_response({"ok": False, "error": "not_found"}, status=404)
-        old = json.loads(row[0])
-        if old["status"] not in {"error", "cancelled", "interrupted", "toobig"}:
-            return web.json_response({"ok": False, "error": "not_retryable"}, status=409)
-        if old.get("delivery_uncertain"):
-            try:
-                consent = await request.json()
-            except Exception:
-                consent = {}
-            if not isinstance(consent, dict) or consent.get("confirm_duplicate_risk") is not True:
-                return web.json_response({"ok": False, "error": "confirm_duplicate_risk"}, status=409)
-        if any(j.get("retry_of") == old["id"] and j["status"] not in
-               {"done", "error", "cancelled", "interrupted", "toobig"} for j in _progress.values()):
-            return web.json_response({"ok": False, "error": "retry_already_queued"}, status=409)
-        # Revalidate service switches and permissions; history is not authorization.
-        urls = extract_urls(old.get("url", ""))
-        extended = level in ("extended", "admin")
-        if not urls or (not extended and (_needs_extended(urls[0]) or old["mode"] == "audio")):
-            return web.json_response({"ok": False, "error": "no_access"}, status=403)
-        active = [j for j in _progress.values() if j["status"] not in
-                  {"done", "error", "cancelled", "interrupted", "toobig"}]
-        if (len(active) >= RUNTIME.queue_limit or
-                sum(j["user_id"] == uid for j in active) >= RUNTIME.user_queue_limit):
-            return web.json_response({"ok": False, "error": "queue_full"}, status=429)
-        target = ChatTarget(bot, uid)
-        job = _new_job(target, old["source"], old["mode"])
-        job["retry_of"] = old["id"]
-        if retained_media_path(old.get("retained")):
-            job["retained_from"] = old["retained"]
-        job.update(url=urls[0], via="miniapp", trim=old.get("trim"),
-                   quality=old.get("quality"), abr=old.get("abr"))
-        try:
-            await save_job(job)
-        except Exception:
-            _progress.pop(job["id"], None)
-            logger.exception("Could not persist retry")
-            return web.json_response({"ok": False, "error": "storage_unavailable"}, status=503)
-        spawn(process_url(bot, target, urls[0], extended, old["mode"] == "audio", "miniapp",
-                          trim=old.get("trim"), quality=old.get("quality"), abr=old.get("abr"), job=job))
-        return web.json_response({"ok": True, "job_id": job["id"]}, status=202)
-
-    async def api_stats(request):
-        user = verify_webapp_init_data(request.headers.get("X-Telegram-Init-Data", ""), BOT_TOKEN)
-        if not _is_admin_user(user):
-            return web.json_response({"ok": False, "error": "forbidden"}, status=403)
-        return web.json_response({"ok": True, "stats": await asyncio.to_thread(db_stats_sync)})
-
-    async def api_events(request):
-        user = verify_webapp_init_data(request.headers.get("X-Telegram-Init-Data", ""), BOT_TOKEN)
-        if not _is_admin_user(user):
-            return web.json_response({"ok": False, "error": "forbidden"}, status=403)
-        try:
-            limit = min(500, max(1, int(request.query.get("limit", "50"))))
-        except Exception:  # noqa: BLE001
-            limit = 50
-        return web.json_response({"ok": True, "events": await asyncio.to_thread(db_events_sync, limit)})
-
-    async def api_settings(request):
-        user = verify_webapp_init_data(request.headers.get("X-Telegram-Init-Data", ""), BOT_TOKEN)
-        if not _is_admin_user(user):
-            return web.json_response({"ok": False, "error": "forbidden"}, status=403)
-        if request.method == "POST":
-            try:
-                body = await request.json()
-            except Exception:  # noqa: BLE001
-                body = {}
-            for k in ("whitelist", "notify_no_access", "lang", "cache", "engine_pref",
-                      "titles_mode", "audio_too"):
-                if k in body:
-                    await asyncio.to_thread(set_setting_sync, k, body[k])
-            for k in FLAGS:
-                if k in body:
-                    await asyncio.to_thread(set_setting_sync, k, body[k])
-            for k, v in body.items():
-                if k.startswith("svc:") and k[4:] in SERVICES:
-                    await asyncio.to_thread(set_setting_sync, k, v)
-            for k in TUNABLES:
-                if k in body:
-                    try:
-                        _, cast, lo, hi = TUNABLES[k]
-                        val = max(lo, min(hi, cast(body[k])))
-                    except (TypeError, ValueError):
-                        continue
-                    await asyncio.to_thread(set_setting_sync, k, val)
-            await asyncio.to_thread(settings_load_sync)
-        return web.json_response({"ok": True, "settings": {
-            "whitelist": "1" if whitelist_on() else "0",
-            "notify_no_access": setting("notify_no_access", "0"),
-            "lang": cur_lang(),
-            "cache": "1" if cache_enabled() else "0",
-            "engine_pref": str(setting("engine_pref", "auto") or "auto"),
-            "titles_mode": titles_mode(),
-            "audio_too": "1" if audio_too_enabled() else "0",
-            "flags": {k: ("1" if flag(k) else "0") for k in FLAGS},
-            "cache_info": cache_info(),
-            "cookies": "1" if cookies_ready() else "0",
-            "cookies_info": cookies_status(),
-            "tunables": {k: tunable(k) for k in TUNABLES},
-        }})
-
-    async def api_backup(request):
-        """Panel button: build the copy and push it to the admin's private chat."""
-        user = verify_webapp_init_data(
-            request.headers.get("X-Telegram-Init-Data", ""), BOT_TOKEN)
-        if not _is_admin_user(user):
-            return web.json_response({"ok": False, "error": "forbidden"}, status=403)
-        if not Path(STATS_DB).exists():
-            return web.json_response({"ok": False, "error": "no_db"}, status=404)
-        ok, kb = await send_backup(bot, ADMIN_ID)
-        if not ok:
-            return web.json_response({"ok": False, "error": "failed"}, status=500)
-        return web.json_response({"ok": True, "kb": kb})
-
-    async def api_cache_clear(request):
-        user = verify_webapp_init_data(
-            request.headers.get("X-Telegram-Init-Data", ""), BOT_TOKEN)
-        if not _is_admin_user(user):
-            return web.json_response({"ok": False, "error": "forbidden"}, status=403)
-        n = len(_cache)
-        cache_clear()
-        logger.info("Cache cleared from the panel (%d entries)", n)
-        return web.json_response({"ok": True, "cleared": n, "info": cache_info()})
-
-    async def api_lang(request):
-        # Any authenticated Mini App user can read the UI language.
-        user = verify_webapp_init_data(request.headers.get("X-Telegram-Init-Data", ""), BOT_TOKEN)
-        if not user or not user.get("id"):
-            return web.json_response({"ok": False, "error": "auth_failed"}, status=403)
-        return web.json_response({"ok": True, "lang": cur_lang()})
-
-    async def api_preview(request):
-        """Fetch title/duration/size for a link before downloading anything."""
-        user = verify_webapp_init_data(request.headers.get("X-Telegram-Init-Data", ""), BOT_TOKEN)
-        if not user or not user.get("id"):
-            return web.json_response({"ok": False, "error": "auth_failed"}, status=403)
-        # The panel is an admin tool; this endpoint starts a yt-dlp process on
-        # a URL of the caller's choosing, so it gets the same gate as the rest.
-        # Панель — інструмент адміна; цей ендпоінт запускає процес yt-dlp за
-        # довільним посиланням, тож ворота в нього ті самі, що й у решти.
-        if not _is_admin_user(user):
-            return web.json_response({"ok": False, "error": "forbidden"}, status=403)
-        raw = request.query.get("url", "")
-        urls = extract_urls(raw)
-        if not urls:
-            return web.json_response({"ok": False, "error": "no_link"}, status=400)
-        url = urls[0]
-        # With All-in on, "any URL" includes the machine's own network. The
-        # download path checks this; the preview used to skip it entirely.
-        # З увімкненим All-in «будь-яке посилання» включає власну мережу
-        # машини. Шлях завантаження це перевіряє, а прев'ю — не перевіряло.
-        if not await url_is_safe(url):
-            return web.json_response({"ok": False, "error": "refused"}, status=400)
-        plat = _platform(url)
-        if SERVICES.get(plat, {}).get("resolve"):
-            q = await resolve_track_title(url)
-            if not q:
-                return web.json_response({"ok": False, "error": "not_found"}, status=404)
-            return web.json_response({"ok": True, "info": {
-                "title": q, "duration": None, "size": None,
-                "source": _source_label(url, plat, True)}})
-        args = ["yt-dlp", "--dump-single-json", "--no-playlist", "--skip-download",
-                "--no-warnings"] + common_ytdlp()
-        _with_auth(args, url)
-        args.append(url)
-        try:
-            # Through the same gate as a download. Without it, a preview per
-            # keystroke would start an unbounded number of yt-dlp processes,
-            # each of them a network client of its own.
-            # Через ті самі ворота, що й завантаження. Без них прев'ю на кожне
-            # натискання клавіші запускало б необмежену кількість процесів
-            # yt-dlp, і кожен з них — окремий мережевий клієнт.
-            out, _ = await capture_process(args, timeout=45)
-            data = json.loads(out or b"{}")
-        except Exception:  # noqa: BLE001
-            return web.json_response({"ok": False, "error": "no_info"}, status=404)
-        if not isinstance(data, dict) or not data:
-            return web.json_response({"ok": False, "error": "no_info"}, status=404)
-        size = data.get("filesize") or data.get("filesize_approx")
-        return web.json_response({"ok": True, "info": {
-            "title": data.get("title"),
-            "duration": data.get("duration"),
-            "size": size,
-            "uploader": data.get("uploader"),
-            "source": _source_label(url, plat, False),
-        }})
-
-    async def api_services(request):
-        user = verify_webapp_init_data(request.headers.get("X-Telegram-Init-Data", ""), BOT_TOKEN)
-        if not _is_admin_user(user):
-            return web.json_response({"ok": False, "error": "forbidden"}, status=403)
-        out = [{"id": sid, "label": svc_label(svc), "enabled": service_enabled(sid),
-                "tier": svc.get("tier", "basic"), "default": bool(svc.get("default", False))}
-               for sid, svc in SERVICES.items() if not svc.get("hidden")]
-        return web.json_response({"ok": True, "services": out})
-
-    async def api_progress(request):
-        user = verify_webapp_init_data(request.headers.get("X-Telegram-Init-Data", ""), BOT_TOKEN)
-        if not user or not user.get("id"):
-            return web.json_response({"ok": False, "error": "auth_failed"}, status=403)
-        uid = int(user["id"])
-        admin = _is_admin_user(user)
-        now = time.time()
-        for jid in list(_progress):
-            j = _progress.get(jid)
-            if not j:
-                continue
-            done = j["status"] in ("done", "error", "toobig", "cancelled", "interrupted")
-            if done and now - j["updated"] > 25:
-                _progress.pop(jid, None)
-        if resolve_access(uid, user.get("username"), uid, False) == "none":
-            return web.json_response({"ok": False, "error": "forbidden"}, status=403)
-        jobs = [j for j in _progress.values()
-                if admin or (j.get("user_id") == uid and j.get("chat_id") == uid)]
-        jobs.sort(key=lambda j: j["ts"], reverse=True)
-        out = [{
-            "id": j["id"], "source": j["source"], "mode": j["mode"],
-            "status": j["status"], "pct": j["pct"], "eta": j["eta"],
-            "speed": j["speed"], "chat_title": j["chat_title"], "ts": j["ts"],
-        } for j in jobs[:30]]
-        return web.json_response({"ok": True, "jobs": out, "admin": admin})
-
-    async def api_thumb(request):
-        user = verify_webapp_init_data(request.headers.get("X-Telegram-Init-Data", ""), BOT_TOKEN)
-        if not user or not user.get("id"):
-            return web.Response(status=403)
-        fid = request.query.get("id", "")
-        if not fid:
-            return web.Response(status=404)
-        uid = int(user["id"])
-        if resolve_access(uid, user.get("username"), uid, False) == "none":
-            return web.Response(status=403)
-        if not _is_admin_user(user):
-            owned = await asyncio.to_thread(
-                _db_query, "SELECT id FROM events WHERE thumb_id=? AND user_id=? AND chat_id=? LIMIT 1",
-                (fid, uid, uid))
-            if not owned:
-                return web.Response(status=404)
-        try:
-            data = await fetch_telegram_file(bot, type("F", (), {"file_id": fid})())
-            return web.Response(body=data, content_type="image/jpeg")
-        except Exception:  # noqa: BLE001
-            return web.Response(status=404)
-
-    def chat_label(ident):
-        """Name the chat from what we have already seen in the events log."""
-        try:
-            rows = _db_query(
-                "SELECT chat_title FROM events WHERE chat_id=? AND chat_title<>'' "
-                "ORDER BY id DESC LIMIT 1", (int(ident),))
-            return (rows[0]["chat_title"] if rows else "") or ""
-        except Exception:  # noqa: BLE001
-            return ""
-
-    async def api_access(request):
-        user = verify_webapp_init_data(request.headers.get("X-Telegram-Init-Data", ""), BOT_TOKEN)
-        if not _is_admin_user(user):
-            return web.json_response({"ok": False, "error": "forbidden"}, status=403)
-        if request.method == "POST":
-            try:
-                body = await request.json()
-            except Exception:  # noqa: BLE001
-                body = {}
-            if body.get("action") == "remove":
-                await asyncio.to_thread(
-                    access_remove_sync, "chat", str(body.get("ident", "")))
-            else:
-                ident = norm_ident("chat", body.get("ident", ""))
-                if ident:
-                    label = (body.get("label") or "").strip() or chat_label(ident)
-                    await asyncio.to_thread(access_add_sync, "chat", ident, "full", label)
-            await asyncio.to_thread(settings_load_sync)
-        rows = await asyncio.to_thread(access_list_sync)
-        return web.json_response({"ok": True, "access": rows})
-
-    async def _init_data_from_body(request):
-        """The panel sends initData in the body for downloads, not the header.
-
-        Reading only the header put every real download into the shared "anon"
-        bucket — so a hundred unauthenticated requests could stop the admin's
-        own downloads, and the per-user limit protected nobody. aiohttp caches
-        the body, so the handler still reads it afterwards.
-        Панель надсилає initData для завантажень у тілі запиту, а не в заголовку.
-        Читання лише заголовка відправляло кожне справжнє завантаження у спільний
-        кошик "anon": сотня неавтентифікованих запитів зупиняла завантаження
-        самому адміну, а ліміт на користувача не захищав нікого. aiohttp кешує
-        тіло, тож обробник прочитає його далі як звичайно.
-        """
-        if request.method != "POST":
-            return ""
-        if not request.content_type.startswith("application/json"):
-            return ""
-        try:
-            body = await request.json()
-        except Exception:  # noqa: BLE001
-            return ""
-        return body.get("initData", "") if isinstance(body, dict) else ""
-
-    @web.middleware
-    async def rate_limit(request, handler):
-        """Cap how often one caller may hit the panel API.
-
-        initData is signed and short-lived, so it cannot be forged — but a
-        valid one belongs to the admin's own session and stays usable for its
-        whole TTL. Nothing above stopped that session from being replayed in a
-        loop, and several endpoints start downloads or read the database.
-        Requests that fail verification share one bucket of their own, so an
-        unauthenticated flood cannot spend the admin's allowance.
-        initData підписана й короткоживуча, тож підробити її не можна — але
-        дійсна належить сесії самого адміна й лишається придатною весь свій
-        строк. Ніщо вище не заважало прокрутити її в циклі, а частина
-        ендпоінтів запускає завантаження або читає базу. Запити, які не
-        пройшли перевірку, мають власний спільний кошик — щоб потік без
-        автентифікації не з'їдав ліміт адміна.
-        """
-        if not request.path.startswith("/api/"):
-            return await handler(request)
-        user = verify_webapp_init_data(
-            request.headers.get("X-Telegram-Init-Data", "")
-            or await _init_data_from_body(request), BOT_TOKEN)
-        key = str(user.get("id")) if user and user.get("id") else "anon"
-        now = time.monotonic()
-        hits = [t for t in _api_hits.get(key, ()) if now - t < API_RATE_WINDOW]
-        if len(hits) >= API_RATE_LIMIT:
-            logger.warning("Rate limit hit by %s on %s", key, request.path)
-            return web.json_response({"ok": False, "error": "rate_limited"}, status=429)
-        hits.append(now)
-        _api_hits[key] = hits
-        return await handler(request)
-
-    app = web.Application(middlewares=[rate_limit])
-    app.router.add_get("/health", health)
-    if WEBAPP_ENABLED:
-        app.router.add_get("/", serve_index)
-        # Exact public asset route, never expose the app directory or /data.
-        async def serve_material(_request):
-            asset = Path(INDEX_HTML_PATH).resolve().parent / "static" / "material.js"
-            if not asset.is_file():
-                return web.Response(status=404, text="Mini App bundle not built")
-            return web.FileResponse(asset, headers={
-                "Cache-Control": "no-cache",
-                "X-Content-Type-Options": "nosniff",
-                "Content-Type": "application/javascript",
-            })
-
-        app.router.add_get("/assets/material.js", serve_material)
-        app.router.add_post("/api/download", api_download)
-        app.router.add_get("/api/history", api_history)
-        app.router.add_post("/api/jobs/{job_id}/cancel", api_cancel)
-        app.router.add_post("/api/jobs/{job_id}/retry", api_retry)
-        app.router.add_get("/api/stats", api_stats)
-        app.router.add_get("/api/events", api_events)
-        app.router.add_get("/api/settings", api_settings)
-        app.router.add_post("/api/settings", api_settings)
-        app.router.add_get("/api/access", api_access)
-        app.router.add_post("/api/access", api_access)
-        app.router.add_post("/api/cache/clear", api_cache_clear)
-        app.router.add_post("/api/backup", api_backup)
-        app.router.add_get("/api/lang", api_lang)
-        app.router.add_get("/api/progress", api_progress)
-        app.router.add_get("/api/thumb", api_thumb)
-        app.router.add_get("/api/services", api_services)
-        app.router.add_get("/api/preview", api_preview)
-        app.router.add_post("/api/services", api_settings)
-    runner = web.AppRunner(app, access_log=None)
-    await runner.setup()
-    site = web.TCPSite(runner, "0.0.0.0", HEALTH_PORT)
-    await site.start()
-    logger.info(
-        "Web server on :%d/health%s", HEALTH_PORT,
-        " + Mini App /" if WEBAPP_ENABLED else "",
-    )
-    return runner
+    return await _http_routes.start_web_server(bot)
 
 
 # ----------------------------------------------------------------------------
@@ -4660,24 +3038,10 @@ def _is_admin(message):
     return bool(ADMIN_ID) and message.from_user and message.from_user.id == ADMIN_ID
 
 
-@dp.message(Command("version"))
 async def cmd_version(message, bot):
-    if not _is_admin(message):
-        return
-    await message.reply(t("checking_versions"), disable_notification=True)
-    report = await check_updates(bot)
-    await message.reply(report, disable_notification=True)
+    return await _telegram_handlers.cmd_version(message, bot)
 
 
-_COOKIE_AUTH = {
-    "instagram": (("instagram.com",), ("sessionid",)),
-    "facebook": (("facebook.com",), ("c_user", "xs")),
-    "tiktok": (("tiktok.com", "douyin.com"), ("sessionid", "sessionid_ss", "sid_tt")),
-    "youtube": (("youtube.com", "google.com"), ("SID", "HSID", "SSID", "SAPISID", "__Secure-3PSID")),
-    "twitter": (("x.com", "twitter.com"), ("auth_token",)),
-    "reddit": (("reddit.com",), ("reddit_session",)),
-}
-_COOKIE_KEYS = tuple(dict.fromkeys(key for _, keys in _COOKIE_AUTH.values() for key in keys))
 
 # TikTok hands out short-lived technical cookies next to the login ones. They
 # are bound to the browser and the IP that created them and die within minutes,
@@ -4691,99 +3055,10 @@ _COOKIE_KEYS = tuple(dict.fromkeys(key for _, keys in _COOKIE_AUTH.values() for 
 # 403 Forbidden на будь-який запит, хоч би який валідний sessionid лежав поруч.
 # Гірше: вони не дають yt-dlp самому розв'язати JS-виклик, а саме на цьому
 # тримається завантаження з TikTok узагалі без cookies.
-_VOLATILE_COOKIES = frozenset((
-    "msToken", "ttwid", "tt_chain_token",
-    "odin_tt", "s_v_web_id", "tt_csrf_token",
-))
-_VOLATILE_DOMAINS = ("tiktok", "douyin")
 
 
-def strip_volatile_cookies(text):
-    """Drop the short-lived TikTok cookies. Returns (clean text, dropped count).
-
-    Only TikTok domains are touched: the same names must never be stripped
-    from another site's session by accident.
-    """
-    kept, dropped = [], 0
-    for line in text.splitlines():
-        parts = line.split("\t")
-        if len(parts) >= 7 and parts[5] in _VOLATILE_COOKIES \
-                and any(d in parts[0].lower() for d in _VOLATILE_DOMAINS):
-            dropped += 1
-            continue
-        kept.append(line)
-    return "\n".join(kept).rstrip("\n") + "\n", dropped
 
 
-def parse_cookies_txt(text):
-    """Validate a Netscape cookies file. Returns (ok, summary) — never logs values."""
-    rows, bad = [], 0
-    for line in text.splitlines():
-        line = line.rstrip("\n")
-        if line.startswith("#HttpOnly_"):
-            line = line[len("#HttpOnly_"):]
-        if not line.strip() or line.lstrip().startswith("#"):
-            continue
-        parts = line.split("\t")
-        if (len(parts) != 7 or parts[1] not in {"TRUE", "FALSE"}
-                or parts[3] not in {"TRUE", "FALSE"} or not parts[2].startswith("/")):
-            bad += 1
-            continue
-        rows.append((parts[0], parts[4], parts[5], parts[6]))
-    if not rows:
-        return False, {"reason": "empty"}
-    if bad:
-        return False, {"reason": "malformed"}
-    domains, names, soonest, soonest_key = set(), set(), None, None
-    services = {}
-    now = time.time()
-    for dom, exp, name, val in rows:
-        if not val:
-            continue
-        domains.add(dom.lstrip("."))
-        try:
-            e = int(exp or 0)
-        except (TypeError, ValueError):
-            return False, {"reason": "malformed"}
-        host = dom.lstrip(".").lower()
-        service = next((svc for svc, (hosts, keys) in _COOKIE_AUTH.items()
-                        if name in keys and any(host == h or host.endswith("." + h) for h in hosts)), None)
-        if service is None:
-            continue
-        names.add(name)
-        summary = services.setdefault(service, {"keys": [], "expires": None, "authentication": "unverified"})
-        if name not in summary["keys"]:
-            summary["keys"].append(name)
-        if e and (summary["expires"] is None or e < summary["expires"]):
-            summary["expires"] = e
-        # Only auth cookies matter for the lifetime: technical ones (wd, rur…)
-        # expire quickly and would understate how long the session lasts.
-        if e and name in _COOKIE_KEYS and (soonest is None or e < soonest):
-            soonest, soonest_key = e, name
-    have = [k for k in _COOKIE_KEYS if k in names]
-    if not have:
-        return False, {"reason": "no_auth", "domains": sorted(domains)}
-    # Round UP: 23 hours left is still "1 day", not "expired".
-    if soonest:
-        secs = soonest - now
-        days = int((secs + 86399) // 86400) if secs > 0 else 0   # 0 = expired
-    else:
-        days = None
-    return True, {
-        "count": len(rows),
-        "domains": sorted(d for d in domains if "." in d)[:4],
-        "auth": have,
-        "days": days,
-        # Which key the countdown is taken from, and when exactly it dies.
-        # Without this a frozen day count looks like a bug in the panel, while
-        # it is usually a key whose expiry the site simply never renews.
-        # З якого ключа рахується залишок і коли саме він помре. Без цього
-        # завмерла кількість днів виглядає як баг панелі, хоча зазвичай це
-        # ключ, якому сайт просто не подовжує термін.
-        "expires": soonest,
-        "expires_key": soonest_key,
-        "services": services,
-    }
 
 
 # Cobalt keeps cookies in its own shape: service name -> a list of cookie
@@ -4792,39 +3067,8 @@ def parse_cookies_txt(text):
 # Cobalt тримає cookies у власному вигляді: назва сервісу -> список рядків із
 # cookie. Наші лежать у форматі Netscape, потрібному yt-dlp, тож одну й ту саму
 # сесію доводиться записувати двічі.
-_COBALT_SERVICES = (
-    ("instagram", (".instagram.com",)),
-    ("youtube", (".youtube.com", ".google.com")),
-    ("twitter", (".twitter.com", ".x.com")),
-    ("reddit", (".reddit.com",)),
-)
 
 
-def cobalt_cookies_from(text):
-    """Turn a Netscape cookies file into Cobalt's cookies.json structure."""
-    jar = {}
-    for line in text.splitlines():
-        raw = line.strip()
-        if not raw:
-            continue
-        # Exporters mark httpOnly cookies with this prefix; it is not a comment.
-        # Експортери позначають httpOnly-cookies саме таким префіксом — це не коментар.
-        if raw.startswith("#HttpOnly_"):
-            raw = raw[len("#HttpOnly_"):]
-        elif raw.startswith("#"):
-            continue
-        parts = raw.split("\t")
-        if len(parts) < 7:
-            continue
-        domain, name, value = parts[0].lower(), parts[5], parts[6]
-        if not name or not value:
-            continue
-        for service, suffixes in _COBALT_SERVICES:
-            if any(domain == s.lstrip(".") or domain.endswith(s) for s in suffixes):
-                jar.setdefault(service, {})[name] = value
-                break
-    return {svc: ["; ".join("%s=%s" % kv for kv in pairs.items())]
-            for svc, pairs in jar.items() if pairs}
 
 
 def write_cobalt_cookies(text):
@@ -4857,15 +3101,6 @@ def write_cobalt_cookies(text):
         return 0
 
 
-def cookie_fingerprint(text):
-    """Stable across newline/comment/order changes; never expose this digest in API."""
-    rows = []
-    for line in text.splitlines():
-        if line.startswith("#HttpOnly_"):
-            line = line[len("#HttpOnly_"):]
-        if line.strip() and not line.lstrip().startswith("#"):
-            rows.append(line.rstrip())
-    return hashlib.sha256("\n".join(sorted(rows)).encode("utf-8")).hexdigest()
 
 
 def store_cookies(text):
@@ -4899,10 +3134,8 @@ def store_cookies(text):
     return path
 
 
-@dp.message(Command("id"))
 async def cmd_id(message):
-    if message.from_user:
-        await message.reply(t("your_id", id=message.from_user.id), disable_notification=True)
+    return await _telegram_handlers.cmd_id(message)
 
 
 TGAPI_ROOTS = ("/var/lib/telegram-bot-api", "/tgapi")
@@ -5019,312 +3252,39 @@ async def send_backup(bot, chat_id):
 
 
 def restore_backup(raw):
-    """Put a backup file back in place. Returns (ok, reason).
-
-    A backup nobody can restore is a false sense of safety: the file arrives,
-    the admin files it away, and finds out on the day it is needed that there
-    was never a way back. The file is checked before anything is replaced —
-    a wrong one would otherwise leave the bot with no database at all.
-    Бекап, який неможливо відновити, — це хибне відчуття безпеки: файл
-    приходить, адмін його відкладає, а в день, коли він знадобиться,
-    зʼясовується, що шляху назад не було. Файл перевіряється до того, як щось
-    замінити: інакше помилковий лишив би бота взагалі без бази.
-    """
-    if not raw.startswith(b"SQLite format 3\x00"):
-        return False, "not_sqlite"
-    tmp = Path(STATS_DB + ".incoming")
-    try:
-        tmp.write_bytes(raw)
-        probe = sqlite3.connect(str(tmp), timeout=10)
-        try:
-            if probe.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
-                return False, "corrupt"
-            names = {r[0] for r in probe.execute(
-                "SELECT name FROM sqlite_master WHERE type='table'")}
-            if not {"events", "settings", "access"} <= names:
-                return False, "wrong_tables"
-            # Table names alone are not enough. A file with the right three
-            # tables but a different shape passes that check and then breaks on
-            # the first insert, with the original already gone. size/thumb_id
-            # are left out: migrations add those.
-            # Самих назв таблиць мало. Файл із трьома правильними таблицями,
-            # але іншою структурою пройшов би перевірку й зламався б на першому
-            # ж записі — коли оригінала вже немає. size/thumb_id не перевіряємо:
-            # їх додають міграції.
-            cols = {r[1] for r in probe.execute("PRAGMA table_info(events)")}
-            if not EVENT_COLUMNS <= cols:
-                logger.warning("Restore refused: events is missing %s",
-                               sorted(EVENT_COLUMNS - cols))
-                return False, "wrong_columns"
-            db_migrate(probe)  # Validate/migrate the incoming copy before touching live data.
-        finally:
-            probe.close()
-
-        # Keep what is being replaced: a restore from the wrong file is
-        # recoverable, a restore over the only copy is not.
-        # Зберегти те, що заміщуємо: відновлення не з того файлу поправне,
-        # відновлення поверх єдиної копії — ні.
-        if Path(STATS_DB).exists():
-            # A plain file copy is wrong here. With WAL on, recent writes live
-            # in the -wal file next to the database, and this function deletes
-            # that file a moment later — so a copied stats.db could arrive
-            # missing everything written since the last checkpoint, which is
-            # exactly the data somebody restoring would want back.
-            # Проста копія файлу тут неправильна. З увімкненим WAL свіжі записи
-            # лежать у файлі -wal поруч із базою, а ця функція видаляє його за
-            # мить — тож скопійований stats.db міг лишитись без усього, що
-            # записане після останньої контрольної точки, тобто саме без тих
-            # даних, які людина й хотіла б повернути.
-            keep_src = sqlite3.connect(STATS_DB, timeout=10)
-            keep_dst = sqlite3.connect(STATS_DB + ".replaced")
-            try:
-                with keep_dst:
-                    keep_src.backup(keep_dst)
-            finally:
-                keep_dst.close()
-                keep_src.close()
-        # SQLite's backup API coordinates with open WAL connections, including Windows.
-        incoming = sqlite3.connect(str(tmp), timeout=10)
-        destination = sqlite3.connect(STATS_DB, timeout=10)
-        try:
-            incoming.backup(destination)
-        finally:
-            destination.close()
-            incoming.close()
-        db_reopen()
-        con = db_conn()
-        db_migrate(con)               # an older backup may predate a migration
-        settings_load_sync()
-        logger.info("Database restored from a backup (schema v%d)",
-                    con.execute("PRAGMA user_version").fetchone()[0])
-        return True, "ok"
-    except Exception as exc:  # noqa: BLE001
-        logger.exception("restore failed")
-        return False, str(exc)[:120]
-    finally:
-        tmp.unlink(missing_ok=True)
+    return _database.restore(raw, db_migrate, settings_load_sync)
 
 
-@dp.message(Command("backup"))
 async def cmd_backup(message, bot):
-    """Send the SQLite database (stats, settings, access lists) to the admin."""
-    if LITE or not _is_admin(message) or message.chat.type != ChatType.PRIVATE:
-        return
-    if not Path(STATS_DB).exists():
-        await message.reply(t("bk_none"), disable_notification=True)
-        return
-    ok, _kb = await send_backup(bot, message.chat.id)
-    if not ok:
-        await message.reply(t("bk_fail"), disable_notification=True)
+    return await _telegram_handlers.cmd_backup(message, bot)
 
 
-@dp.message(Command("cookies"))
 async def cmd_cookies(message):
-    """Show cookies status. /cookies delete removes the stored file."""
-    if LITE or not _is_admin(message):
-        return          # LITE keeps cookies read-only, mounted from the host
-    arg = (message.text or "").split(maxsplit=1)
-    path = Path(COOKIES_FILE)
-    if len(arg) > 1 and arg[1].strip().lower() in ("delete", "remove", "видалити"):
-        try:
-            path.unlink(missing_ok=True)
-            write_cobalt_cookies("")
-            await message.reply(t("ck_deleted"), disable_notification=True)
-        except Exception:  # noqa: BLE001
-            await message.reply(t("ck_delete_fail"), disable_notification=True)
-        return
-    if not cookies_ready():
-        await message.reply(t("ck_absent"), disable_notification=True)
-        return
-    try:
-        ok, info = parse_cookies_txt(path.read_text(encoding="utf-8", errors="ignore"))
-    except Exception:  # noqa: BLE001
-        ok, info = False, {}
-    if not ok:
-        await message.reply(t("ck_absent"), disable_notification=True)
-        return
-    await message.reply(
-        t("ck_status", n=info["count"], sites=", ".join(info["domains"]) or "?",
-          auth=", ".join(info["auth"]),
-          days=(info["days"] if info["days"] is not None else "?")),
-        disable_notification=True,
-    )
+    return await _telegram_handlers.cmd_cookies(message)
 
 
-@dp.message(F.text.func(lambda s: bool(s) and (
-    s.lstrip().startswith("# Netscape") or s.lstrip().startswith("# HTTP Cookie File")
-    or ("\t" in s and ".instagram.com" in s) or ("\t" in s and "sessionid" in s))))
 async def on_cookies_text(message):
-    """Fallback: admin pastes the cookies file contents straight into the chat."""
-    if LITE:
-        return
-    if not _is_admin(message) or message.chat.type != ChatType.PRIVATE:
-        return
-    text, dropped = strip_volatile_cookies(message.text or "")
-    ok, info = parse_cookies_txt(text)
-    if not ok:
-        await message.reply(
-            t("ck_no_auth") if info.get("reason") == "no_auth" else t("ck_bad"),
-            disable_notification=True)
-        return
-    try:
-        store_cookies(text)
-    except Exception:  # noqa: BLE001
-        logger.exception("cookies store failed")
-        await message.reply(t("ck_bad"), disable_notification=True)
-        return
-    logger.info("Cookies updated by admin (pasted): %d entries, %d volatile dropped",
-                info["count"], dropped)
-    await asyncio.to_thread(set_setting_sync, "ck_state", "ok")
-    await asyncio.to_thread(settings_load_sync)
-    await message.reply(
-        t("ck_saved", n=info["count"], sites=", ".join(info["domains"]) or "?",
-          auth=", ".join(info["auth"]),
-          days=(info["days"] if info["days"] is not None else "?")),
-        disable_notification=True)
-    try:
-        await bot_delete_safe(message)
-    except Exception:  # noqa: BLE001
-        pass
+    return await _telegram_handlers.on_cookies_text(message)
 
 
 async def bot_delete_safe(message):
-    await message.bot.delete_message(message.chat.id, message.message_id)
+    return await _telegram_handlers.bot_delete_safe(message)
 
 
 async def handle_restore(message, bot, doc):
-    """Admin sent a .db back — check it, put it in place, reload."""
-    size = getattr(doc, "file_size", 0) or 0
-    if size > RESTORE_MAX_BYTES:
-        await message.reply(t("rs_too_big"), disable_notification=True)
-        return
-    try:
-        raw = await fetch_telegram_file(bot, doc)
-    except Exception as exc:  # noqa: BLE001
-        await message.reply(t("ck_fetch_fail", err=telegram_file_error(exc)),
-                            disable_notification=True)
-        return
-    ok, reason = await asyncio.to_thread(restore_backup, raw)
-    if not ok:
-        await message.reply(t("rs_bad", why=reason), disable_notification=True)
-        return
-    stats = await asyncio.to_thread(db_stats_sync)
-    await message.reply(t("rs_ok", n=stats.get("total", 0)), disable_notification=True)
+    return await _telegram_handlers.handle_restore(message, bot, doc)
 
 
-@dp.message(F.document)
 async def on_cookies_document(message, bot):
-    """Admin sends a cookies file in private -> validate, store, delete the message."""
-    if LITE:
-        return
-    if not _is_admin(message) or message.chat.type != ChatType.PRIVATE:
-        return
-    doc = message.document
-    name = (getattr(doc, "file_name", "") or "").lower()
-    if name.endswith(".db"):
-        await handle_restore(message, bot, doc)
-        return
-    if not (name.endswith(".txt") or "cookie" in name):
-        return                      # not for us — stay silent
-    if (getattr(doc, "file_size", 0) or 0) > COOKIES_MAX_BYTES:
-        await message.reply(t("ck_too_big"), disable_notification=True)
-        return
-    try:
-        raw = await fetch_telegram_file(bot, doc)
-        text, dropped = strip_volatile_cookies(raw.decode("utf-8", "ignore"))
-    except Exception as exc:  # noqa: BLE001
-        reason = telegram_file_error(exc)
-        logger.warning("cookies download failed: %s", reason)
-        await message.reply(t("ck_fetch_fail", err=reason),
-                            disable_notification=True)
-        return
-    if not text.strip():
-        await message.reply(t("ck_bad"), disable_notification=True)
-        return
-
-    ok, info = parse_cookies_txt(text)
-    if not ok:
-        await message.reply(
-            t("ck_no_auth") if info.get("reason") == "no_auth" else t("ck_bad"),
-            disable_notification=True)
-        return
-
-    try:
-        store_cookies(text)
-    except Exception:  # noqa: BLE001
-        logger.exception("cookies store failed")
-        await message.reply(t("ck_bad"), disable_notification=True)
-        return
-
-    logger.info("Cookies updated by admin: %d entries, auth=%s, %d volatile dropped",
-                info["count"], ",".join(info["auth"]), dropped)
-    await asyncio.to_thread(set_setting_sync, "ck_state", "ok")
-    await asyncio.to_thread(settings_load_sync)
-    await message.reply(
-        t("ck_saved", n=info["count"], sites=", ".join(info["domains"]) or "?",
-          auth=", ".join(info["auth"]),
-          days=(info["days"] if info["days"] is not None else "?")),
-        disable_notification=True)
-    # The file is a live credential — remove it from the chat history.
-    try:
-        await bot.delete_message(message.chat.id, message.message_id)
-    except Exception:  # noqa: BLE001
-        pass
+    return await _telegram_handlers.on_cookies_document(message, bot)
 
 
-@dp.message(Command("start", "help"))
 async def cmd_start(message):
-    is_private = message.chat.type == ChatType.PRIVATE
-    if LITE:
-        await message.reply(t("lite_private") if is_private else t("start_group"),
-                            disable_notification=True)
-        return
-    await message.reply(
-        t("start_private") if is_private else t("start_group"),
-        disable_notification=True,
-    )
+    return await _telegram_handlers.cmd_start(message)
 
 
-@dp.message(F.text | F.caption)
 async def handle_message(message, bot):
-    text = message.text or message.caption or ""
-    urls = extract_urls(text)
-    if not urls:
-        return
-
-    is_group = message.chat.type in (ChatType.GROUP, ChatType.SUPERGROUP)
-    fu = message.from_user
-    level = resolve_access(
-        fu.id if fu else None, fu.username if fu else None, message.chat.id, is_group
-    )
-    if level == "none":
-        if setting("notify_no_access", "0") == "1":
-            await message.reply(t("no_access"))
-        return
-
-    is_extended = level in ("extended", "admin")
-    text_audio = _wants_audio(text) and not LITE
-
-    # Full YouTube videos (watch) need extended access; short-form is for everyone.
-    targets = [u for u in urls if is_extended or not _needs_extended(u)]
-    if not targets:
-        return
-    targets = await expand_targets(targets, is_extended)
-    if not targets:
-        return
-    _cap = tunable("max_links")
-    if len(targets) > _cap:
-        logger.info("Capping %d links to %d in chat %s",
-                    len(targets), _cap, message.chat.id)
-        targets = targets[:_cap]
-    trim = None if LITE else _extract_trim(text, urls)
-    logger.info("Processing %d link(s) in chat %s (level=%s)", len(targets), message.chat.id, level)
-    await asyncio.gather(
-        *(process_url(bot, message, u, is_extended,
-                      _is_youtube_music(u) or (is_extended and text_audio), trim=trim)
-          for u in targets),
-        return_exceptions=True,
-    )
+    return await _telegram_handlers.handle_message(message, bot)
 
 
 async def probe_http(url, timeout=5):
@@ -5496,6 +3456,7 @@ async def main():
     else:
         bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=None))
     bot.session.middleware(FloodMiddleware())
+    await resume_queued_jobs(bot)
     logger.info("Instagram/Facebook engines: %s (cookies: %s)",
                 " -> ".join(engine_order("instagram", SERVICES["instagram"])),
                 "yes" if cookies_ready() else "no")
@@ -5566,6 +3527,198 @@ async def main():
     await shutdown(bot)
     await web_runner.cleanup()
 
+
+
+_downloaders = downloaders.Downloaders(downloaders.Dependencies(
+    _build_ytdlp_args=lambda *args, **kwargs: _build_ytdlp_args(*args, **kwargs),
+    _build_ytdlp_audio_args=lambda *args, **kwargs: _build_ytdlp_audio_args(*args, **kwargs),
+    _ckey=lambda *args, **kwargs: _ckey(*args, **kwargs),
+    _cobalt_once=lambda *args, **kwargs: _cobalt_once(*args, **kwargs),
+    _combined_fmt=lambda *args, **kwargs: _combined_fmt(*args, **kwargs),
+    _count_video_frames=lambda *args, **kwargs: _count_video_frames(*args, **kwargs),
+    _expects_video=lambda *args, **kwargs: _expects_video(*args, **kwargs),
+    _ffprobe_json=lambda *args, **kwargs: _ffprobe_json(*args, **kwargs),
+    _inflight_lock=lambda *args, **kwargs: _inflight_lock(*args, **kwargs),
+    _is_full_youtube=lambda *args, **kwargs: _is_full_youtube(*args, **kwargs),
+    _is_image_file=lambda *args, **kwargs: _is_image_file(*args, **kwargs),
+    _is_playlist=lambda *args, **kwargs: _is_playlist(*args, **kwargs),
+    _merge_fmt=lambda *args, **kwargs: _merge_fmt(*args, **kwargs),
+    _platform=lambda *args, **kwargs: _platform(*args, **kwargs),
+    _run_ytdlp=lambda *args, **kwargs: _run_ytdlp(*args, **kwargs),
+    _update_job_progress=lambda *args, **kwargs: _update_job_progress(*args, **kwargs),
+    _with_auth=lambda *args, **kwargs: _with_auth(*args, **kwargs),
+    audio_too_enabled=lambda *args, **kwargs: audio_too_enabled(*args, **kwargs),
+    cache_del=lambda *args, **kwargs: cache_del(*args, **kwargs),
+    cache_enabled=lambda *args, **kwargs: cache_enabled(*args, **kwargs),
+    cache_get=lambda *args, **kwargs: cache_get(*args, **kwargs),
+    cache_set=lambda *args, **kwargs: cache_set(*args, **kwargs),
+    capture_process=lambda *args, **kwargs: capture_process(*args, **kwargs),
+    cleanup=lambda *args, **kwargs: cleanup(*args, **kwargs),
+    cobalt_request=lambda *args, **kwargs: cobalt_request(*args, **kwargs),
+    common_ytdlp=lambda *args, **kwargs: common_ytdlp(*args, **kwargs),
+    cookies_ready=lambda *args, **kwargs: cookies_ready(*args, **kwargs),
+    deliver_file=lambda *args, **kwargs: deliver_file(*args, **kwargs),
+    download_file=lambda *args, **kwargs: download_file(*args, **kwargs),
+    ffmpeg_extract_mp3=lambda *args, **kwargs: ffmpeg_extract_mp3(*args, **kwargs),
+    flag=lambda *args, **kwargs: flag(*args, **kwargs),
+    job_stage=lambda *args, **kwargs: job_stage(*args, **kwargs),
+    keep_for_soundtrack=lambda *args, **kwargs: keep_for_soundtrack(*args, **kwargs),
+    make_thumbnail=lambda *args, **kwargs: make_thumbnail(*args, **kwargs),
+    managed_process=lambda *args, **kwargs: managed_process(*args, **kwargs),
+    note_failure=lambda *args, **kwargs: note_failure(*args, **kwargs),
+    probe_tags=lambda *args, **kwargs: probe_tags(*args, **kwargs),
+    probe_video=lambda *args, **kwargs: probe_video(*args, **kwargs),
+    send_album_files=lambda *args, **kwargs: send_album_files(*args, **kwargs),
+    send_media=lambda *args, **kwargs: send_media(*args, **kwargs),
+    send_video_with_meta=lambda *args, **kwargs: send_video_with_meta(*args, **kwargs),
+    t=lambda *args, **kwargs: t(*args, **kwargs),
+    tikwm_request=lambda *args, **kwargs: tikwm_request(*args, **kwargs),
+    titles_mode=lambda *args, **kwargs: titles_mode(*args, **kwargs),
+    try_ytdlp_send=lambda *args, **kwargs: try_ytdlp_send(*args, **kwargs),
+    tunable=lambda *args, **kwargs: tunable(*args, **kwargs),
+    url_is_safe=lambda *args, **kwargs: url_is_safe(*args, **kwargs),
+    validate_media=lambda *args, **kwargs: validate_media(*args, **kwargs),
+    verify_media=lambda *args, **kwargs: verify_media(*args, **kwargs),
+    ytdlp_audio=lambda *args, **kwargs: ytdlp_audio(*args, **kwargs),
+    ytdlp_download=lambda *args, **kwargs: ytdlp_download(*args, **kwargs),
+    ytdlp_playlist_entries=lambda *args, **kwargs: ytdlp_playlist_entries(*args, **kwargs),
+    get_COBALT_API_URL=lambda: COBALT_API_URL,
+    get_COOKIES_FILE=lambda: COOKIES_FILE,
+    get_MAX_FILE_SIZE=lambda: MAX_FILE_SIZE,
+    get_PROGRESS_TEMPLATE=lambda: PROGRESS_TEMPLATE,
+    get_PROXY=lambda: PROXY,
+    get_TIKTOK_API_HOSTNAME=lambda: TIKTOK_API_HOSTNAME,
+    get_TIKWM_API=lambda: TIKWM_API,
+    get_USER_AGENT=lambda: USER_AGENT,
+    get_VERIFY_DEEP_MAX_SIZE=lambda: VERIFY_DEEP_MAX_SIZE,
+    get_WORK_DIR=lambda: WORK_DIR,
+    get__ABR=lambda: _ABR,
+    get__AUDIO_SRC=lambda: _AUDIO_SRC,
+    get__COMMON_YTDLP=lambda: _COMMON_YTDLP,
+    get__FAIL_REASON=lambda: _FAIL_REASON,
+    get__JOB=lambda: _JOB,
+    get__SOFT_REJECT=lambda: _SOFT_REJECT,
+    get__TITLE=lambda: _TITLE,
+    get__TRIM=lambda: _TRIM,
+    get__title_cache=lambda: _title_cache,
+    get_download_semaphore=lambda: download_semaphore,
+    get_logger=lambda: logger,
+))
+
+
+_http_routes = http_routes.HttpRoutes(http_routes.Dependencies(
+    _db_query=lambda *args, **kwargs: _db_query(*args, **kwargs),
+    _extract_trim=lambda *args, **kwargs: _extract_trim(*args, **kwargs),
+    _is_youtube_music=lambda *args, **kwargs: _is_youtube_music(*args, **kwargs),
+    _needs_extended=lambda *args, **kwargs: _needs_extended(*args, **kwargs),
+    _new_job=lambda *args, **kwargs: _new_job(*args, **kwargs),
+    _platform=lambda *args, **kwargs: _platform(*args, **kwargs),
+    _source_label=lambda *args, **kwargs: _source_label(*args, **kwargs),
+    _with_auth=lambda *args, **kwargs: _with_auth(*args, **kwargs),
+    access_add_sync=lambda *args, **kwargs: access_add_sync(*args, **kwargs),
+    access_list_sync=lambda *args, **kwargs: access_list_sync(*args, **kwargs),
+    access_remove_sync=lambda *args, **kwargs: access_remove_sync(*args, **kwargs),
+    audio_too_enabled=lambda *args, **kwargs: audio_too_enabled(*args, **kwargs),
+    cache_clear=lambda *args, **kwargs: cache_clear(*args, **kwargs),
+    cache_enabled=lambda *args, **kwargs: cache_enabled(*args, **kwargs),
+    cache_info=lambda *args, **kwargs: cache_info(*args, **kwargs),
+    capture_process=lambda *args, **kwargs: capture_process(*args, **kwargs),
+    common_ytdlp=lambda *args, **kwargs: common_ytdlp(*args, **kwargs),
+    cookies_ready=lambda *args, **kwargs: cookies_ready(*args, **kwargs),
+    cookies_status=lambda *args, **kwargs: cookies_status(*args, **kwargs),
+    cur_lang=lambda *args, **kwargs: cur_lang(*args, **kwargs),
+    db_events_sync=lambda *args, **kwargs: db_events_sync(*args, **kwargs),
+    db_stats_sync=lambda *args, **kwargs: db_stats_sync(*args, **kwargs),
+    expand_targets=lambda *args, **kwargs: expand_targets(*args, **kwargs),
+    extract_urls=lambda *args, **kwargs: extract_urls(*args, **kwargs),
+    fetch_telegram_file=lambda *args, **kwargs: fetch_telegram_file(*args, **kwargs),
+    flag=lambda *args, **kwargs: flag(*args, **kwargs),
+    job_history=lambda *args, **kwargs: job_history(*args, **kwargs),
+    process_url=lambda *args, **kwargs: process_url(*args, **kwargs),
+    resolve_access=lambda *args, **kwargs: resolve_access(*args, **kwargs),
+    resolve_track_title=lambda *args, **kwargs: resolve_track_title(*args, **kwargs),
+    retained_media_path=lambda *args, **kwargs: retained_media_path(*args, **kwargs),
+    save_job=lambda *args, **kwargs: save_job(*args, **kwargs),
+    save_jobs=lambda *args, **kwargs: save_jobs(*args, **kwargs),
+    send_backup=lambda *args, **kwargs: send_backup(*args, **kwargs),
+    service_enabled=lambda *args, **kwargs: service_enabled(*args, **kwargs),
+    set_setting_sync=lambda *args, **kwargs: set_setting_sync(*args, **kwargs),
+    setting=lambda *args, **kwargs: setting(*args, **kwargs),
+    settings_load_sync=lambda *args, **kwargs: settings_load_sync(*args, **kwargs),
+    spawn=lambda *args, **kwargs: spawn(*args, **kwargs),
+    svc_label=lambda *args, **kwargs: svc_label(*args, **kwargs),
+    titles_mode=lambda *args, **kwargs: titles_mode(*args, **kwargs),
+    tunable=lambda *args, **kwargs: tunable(*args, **kwargs),
+    url_is_safe=lambda *args, **kwargs: url_is_safe(*args, **kwargs),
+    verify_webapp_init_data=lambda *args, **kwargs: verify_webapp_init_data(*args, **kwargs),
+    whitelist_on=lambda *args, **kwargs: whitelist_on(*args, **kwargs),
+    get_ADMIN_ID=lambda: ADMIN_ID,
+    get_API_RATE_LIMIT=lambda: API_RATE_LIMIT,
+    get_API_RATE_WINDOW=lambda: API_RATE_WINDOW,
+    get_BOT_TOKEN=lambda: BOT_TOKEN,
+    get_FLAGS=lambda: FLAGS,
+    get_HEALTH_PORT=lambda: HEALTH_PORT,
+    get_INDEX_HTML_PATH=lambda: INDEX_HTML_PATH,
+    get_RUNTIME=lambda: RUNTIME,
+    get_SERVICES=lambda: SERVICES,
+    get_STATS_DB=lambda: STATS_DB,
+    get_TUNABLES=lambda: TUNABLES,
+    get_WEBAPP_ENABLED=lambda: WEBAPP_ENABLED,
+    get__api_hits=lambda: _api_hits,
+    get__cache=lambda: _cache,
+    get__db_healthy=lambda: _db_healthy,
+    get__job_tasks=lambda: _job_tasks,
+    get__progress=lambda: _progress,
+    get__restoring=lambda: _restoring,
+    get_logger=lambda: logger,
+))
+
+
+def _set_restoring(value):
+    global _restoring
+    _restoring = value
+
+_telegram_handlers = telegram_handlers.TelegramHandlers(telegram_handlers.Dependencies(
+    _extract_trim=lambda *args, **kwargs: _extract_trim(*args, **kwargs),
+    _is_admin=lambda *args, **kwargs: _is_admin(*args, **kwargs),
+    _is_youtube_music=lambda *args, **kwargs: _is_youtube_music(*args, **kwargs),
+    _needs_extended=lambda *args, **kwargs: _needs_extended(*args, **kwargs),
+    _wants_audio=lambda *args, **kwargs: _wants_audio(*args, **kwargs),
+    bot_delete_safe=lambda *args, **kwargs: bot_delete_safe(*args, **kwargs),
+    check_cookie_authentication=lambda *args, **kwargs: check_cookie_authentication(*args, **kwargs),
+    check_updates=lambda *args, **kwargs: check_updates(*args, **kwargs),
+    cookie_days_display=lambda *args, **kwargs: cookie_days_display(*args, **kwargs),
+    cookies_ready=lambda *args, **kwargs: cookies_ready(*args, **kwargs),
+    db_stats_sync=lambda *args, **kwargs: db_stats_sync(*args, **kwargs),
+    expand_targets=lambda *args, **kwargs: expand_targets(*args, **kwargs),
+    extract_urls=lambda *args, **kwargs: extract_urls(*args, **kwargs),
+    fetch_telegram_file=lambda *args, **kwargs: fetch_telegram_file(*args, **kwargs),
+    handle_restore=lambda *args, **kwargs: handle_restore(*args, **kwargs),
+    process_url=lambda *args, **kwargs: process_url(*args, **kwargs),
+    resolve_access=lambda *args, **kwargs: resolve_access(*args, **kwargs),
+    restore_backup=lambda *args, **kwargs: restore_backup(*args, **kwargs),
+    send_backup=lambda *args, **kwargs: send_backup(*args, **kwargs),
+    set_setting_sync=lambda *args, **kwargs: set_setting_sync(*args, **kwargs),
+    setting=lambda *args, **kwargs: setting(*args, **kwargs),
+    settings_load_sync=lambda *args, **kwargs: settings_load_sync(*args, **kwargs),
+    spawn=lambda *args, **kwargs: spawn(*args, **kwargs),
+    store_cookies=lambda *args, **kwargs: store_cookies(*args, **kwargs),
+    t=lambda *args, **kwargs: t(*args, **kwargs),
+    telegram_file_error=lambda *args, **kwargs: telegram_file_error(*args, **kwargs),
+    tunable=lambda *args, **kwargs: tunable(*args, **kwargs),
+    write_cobalt_cookies=lambda *args, **kwargs: write_cobalt_cookies(*args, **kwargs),
+    get_COOKIES_FILE=lambda: COOKIES_FILE,
+    get_COOKIES_MAX_BYTES=lambda: COOKIES_MAX_BYTES,
+    get_LITE=lambda: LITE,
+    get_RESTORE_MAX_BYTES=lambda: RESTORE_MAX_BYTES,
+    get_STATS_DB=lambda: STATS_DB,
+    get__job_tasks=lambda: _job_tasks,
+    get__progress=lambda: _progress,
+    get__restoring=lambda: _restoring,
+    get_logger=lambda: logger,
+    set__restoring=_set_restoring,
+))
+telegram_handlers.register_handlers(dp, _telegram_handlers)
 
 if __name__ == "__main__":
     asyncio.run(main())

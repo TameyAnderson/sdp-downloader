@@ -304,16 +304,29 @@ class TestJobStateIsolation(unittest.TestCase):
     """
 
     def test_every_call_site_starts_its_own_task(self):
-        src = read("bot.py")
-        for i, line in enumerate(src.splitlines()):
-            if "process_url(" not in line or line.lstrip().startswith("#"):
-                continue
-            if "async def process_url" in line:
-                continue
-            context = "\n".join(src.splitlines()[max(0, i - 2):i + 1])
-            with self.subTest(line=line.strip()[:60]):
-                self.assertTrue("spawn(" in context or "gather(" in context,
-                                "process_url is awaited in a shared context")
+        import ast
+        for path in ("bot.py", "sdp/http_routes.py", "sdp/telegram_handlers.py"):
+            tree = ast.parse(read(path))
+            parents = {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
+                name = getattr(node.func, "id", getattr(node.func, "attr", ""))
+                if name != "process_url":
+                    continue
+                ancestors = []
+                parent = parents.get(node)
+                while parent is not None:
+                    ancestors.append(parent)
+                    parent = parents.get(parent)
+                # A dependency provider returns a coroutine; its caller owns scheduling.
+                if any(isinstance(p, ast.Lambda) for p in ancestors):
+                    continue
+                scheduled = any(isinstance(p, ast.Call) and
+                                getattr(p.func, "id", getattr(p.func, "attr", "")) in {"spawn", "gather"}
+                                for p in ancestors)
+                with self.subTest(file=path, line=node.lineno):
+                    self.assertTrue(scheduled, "process_url is awaited in a shared context")
 
     def test_the_job_state_is_set_at_the_top_of_the_job(self):
         """Setting any of these before the task exists would leak them."""

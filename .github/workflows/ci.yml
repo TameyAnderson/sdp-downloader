@@ -29,12 +29,12 @@ jobs:
 
       - name: Перевірка Python та lock-файлу
         run: |
-          uv run --locked ruff check bot.py tests
+          uv run --locked ruff check bot.py sdp tests
           uv export --locked --no-dev --no-emit-project --format requirements-txt --output-file requirements.lock
           git diff --exit-code -- requirements.lock
 
       - name: Компіляція Python
-        run: python -m compileall -q bot.py tests
+        run: python -m compileall -q bot.py sdp tests
 
       - name: Тести
         run: |
@@ -48,10 +48,11 @@ jobs:
         with:
           node-version: "22"
 
-      - name: Збірка Material Web
+      - name: Збірка React Mini App та компонентні тести
         run: |
           npm ci --no-audit --no-fund
           npm run build
+          npm run test:unit
 
       - name: Контракт API
         run: |

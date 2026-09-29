@@ -67,7 +67,7 @@ class TestCobaltShapes(unittest.TestCase):
         self.assertIsNone(items_from(COBALT_LOCAL))
 
     def test_the_request_matches_the_documented_schema(self):
-        src = read("bot.py")
+        src = read("sdp/downloaders.py")
         block = src[src.index("async def cobalt_request"):]
         block = block[:block.index("async def download_file")]
         for key in ("videoQuality", "filenameStyle", "localProcessing"):

@@ -3,6 +3,7 @@ WORKDIR /build
 COPY package.json package-lock.json ./
 RUN npm ci --no-audit --no-fund
 COPY frontend ./frontend
+COPY tsconfig.json ./
 RUN npm run build
 
 FROM python:3.12-slim
@@ -25,6 +26,7 @@ COPY requirements.txt requirements.lock ./
 RUN pip install --no-cache-dir --require-hashes -r requirements.lock
 
 COPY bot.py entrypoint.sh index.html ./
+COPY sdp ./sdp
 COPY --from=miniapp /build/static ./static
 RUN chmod +x entrypoint.sh
 

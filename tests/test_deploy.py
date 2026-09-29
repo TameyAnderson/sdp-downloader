@@ -113,7 +113,7 @@ class TestSecrets(unittest.TestCase):
         bad = []
         for path in ROOT.rglob("*"):
             if not path.is_file() or any(p in path.parts for p in (
-                    ".git", ".venv", ".venv312", "node_modules", ".hypothesis", ".pytest_cache")):
+                    ".git", ".venv", ".venv312", "node_modules", ".hypothesis", ".pytest_cache", "backups")):
                 continue
             if path.suffix.lower() in (".png", ".jpg", ".mp4", ".db", ".pyc"):
                 continue

@@ -2,14 +2,14 @@
 
 <p><b>English</b> · <a href="README.uk.md">Українська</a></p>
 
-Plain standard library, no pytest, no extra dependencies (except `pyyaml`).
+Run both the legacy unittest cases and new pytest/async/Hypothesis tests from the project root:
 
 ```bash
-cd tests
-python -m unittest discover -s . -p "test_*.py" -v
+uv sync --locked
+uv run coverage run -m pytest -q
 ```
 
-CI runs exactly this on every push.
+CI also checks Ruff, dependency locks, vulnerabilities, the React build and browser tests.
 
 ## Running them before you push
 
@@ -38,8 +38,8 @@ not versioned, so this stays in your clone only.
 ### Mini App browser checks (optional)
 
 First run `npm ci` and `npm run build` in the project root: tests load the real
-Material Web bundle, not mock components. With Node.js, `playwright` and its Chromium browser installed, run
-`node tests/miniapp-ui.cjs` from the project root. Set `PLAYWRIGHT_CHANNEL=msedge`
+React/Material bundle, not mock components. With Node.js, `playwright` and its Chromium browser installed, run
+`npm run test:ui` from the project root; `npm run test:unit` runs component tests. Set `PLAYWRIGHT_CHANNEL=msedge`
 to use installed Edge instead. This separate suite intercepts all network requests:
 it does not contact Telegram or the real bot. It checks themes, responsive layout,
 keyboard controls, translations, download/settings requests, and error/empty states.

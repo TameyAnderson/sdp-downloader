@@ -94,13 +94,13 @@ class TestLinkFiltering(unittest.IsolatedAsyncioTestCase):
         break a count while breaking no rule.
         """
         import ast
-        tree = ast.parse(read("bot.py"))
+        tree = ast.parse(read("bot.py") + "\n" + read("sdp/downloaders.py"))
         waivers = set()
         for node in ast.walk(tree):
             if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 continue
             for call in (c for c in ast.walk(node) if isinstance(c, ast.Call)):
-                if getattr(call.func, "id", "") != "url_is_safe":
+                if getattr(call.func, "id", getattr(call.func, "attr", "")) != "url_is_safe":
                     continue
                 if any(k.arg == "internal_ok" and getattr(k.value, "value", False)
                        for k in call.keywords):
@@ -128,7 +128,7 @@ class TestItIsWiredIn(unittest.TestCase):
         and broke this test while the rule it guards was never violated.
         """
         import re
-        src = read("bot.py")
+        src = read("sdp/downloaders.py")
         block = src[src.index("async def download_file"):]
         block = block[:block.index("try:")]
         self.assertRegex(block, r"url_is_safe\(\s*url\b")
@@ -171,19 +171,19 @@ class TestPanelRateLimit(unittest.TestCase):
     """Signed initData cannot be forged, but it can be replayed for its whole TTL."""
 
     def test_the_middleware_is_installed(self):
-        src = read("bot.py")
+        src = read("sdp/http_routes.py")
         self.assertIn("web.Application(middlewares=[rate_limit])", src)
 
     def test_only_the_api_is_limited(self):
         """/health is what the container healthcheck hits every few seconds."""
-        src = read("bot.py")
+        src = read("sdp/http_routes.py")
         block = src[src.index("async def rate_limit"):]
         block = block[:block.index("app = web.Application")]
         self.assertIn('request.path.startswith("/api/")', block)
         self.assertIn("429", block)
 
     def test_unverified_callers_share_one_bucket(self):
-        src = read("bot.py")
+        src = read("sdp/http_routes.py")
         block = src[src.index("async def rate_limit"):]
         block = block[:block.index("app = web.Application")]
         self.assertIn('"anon"', block,

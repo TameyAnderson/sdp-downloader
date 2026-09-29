@@ -48,7 +48,7 @@ class TestNoMarkdownParsing(unittest.TestCase):
 
     def test_caption_is_passed_through_untouched(self):
         """The caption is not escaped or trimmed — it is passed through as is."""
-        src = read("bot.py")
+        src = read("sdp/downloaders.py")
         block = src[src.index("async def send_video_with_meta"):]
         block = block[:block.index("sent = await message.reply_video")]
         self.assertIn('kwargs["caption"] = cap[:1000]', block)
@@ -90,7 +90,7 @@ class TestSoundtrackReusesTheDownload(unittest.TestCase):
     """
 
     def test_the_sent_file_is_kept_before_cleanup(self):
-        src = read("bot.py")
+        src = read("sdp/downloaders.py")
         block = src[src.index("async def try_ytdlp_send"):]
         block = block[:block.index("async def try_ytdlp_audio")]
         keep = block.index("keep_for_soundtrack(video)")
@@ -98,7 +98,7 @@ class TestSoundtrackReusesTheDownload(unittest.TestCase):
         self.assertLess(keep, wipe, "the file is deleted before it can be reused")
 
     def test_local_file_is_tried_before_the_network(self):
-        src = read("bot.py")
+        src = read("sdp/downloaders.py")
         block = src[src.index("async def try_ytdlp_audio"):]
         block = block[:block.index("finally:")]
         local = block.index("ffmpeg_extract_mp3(")
@@ -107,18 +107,50 @@ class TestSoundtrackReusesTheDownload(unittest.TestCase):
 
     def test_the_network_path_is_still_there(self):
         """Cobalt and carousels have no local file — the fallback must stay."""
-        src = read("bot.py")
-        self.assertIn("audio_path, error = await ytdlp_audio(url)", src)
+        src = read("sdp/downloaders.py")
+        self.assertIn("audio_path, error = await self.deps.ytdlp_audio(url)", src)
 
     def test_nothing_is_left_on_disk(self):
-        src = read("bot.py")
+        src = read("sdp/downloaders.py")
         block = src[src.index("async def try_ytdlp_audio"):]
         self.assertRegex(block, r"cleanup\(\s*local_src")
         # the early return in _maybe_soundtrack must clear it too
+        src = read("bot.py")
         soundtrack = src[src.index("async def _maybe_soundtrack"):]
         soundtrack = soundtrack[:soundtrack.index("return")]
         self.assertIn("cleanup(_AUDIO_SRC.get())", soundtrack,
                       "with the soundtrack off the file stays in /tmp forever")
+
+
+class TestReelsNeverArriveAsPhotos(unittest.TestCase):
+    """Seen in production: yt-dlp's Instagram extractor broke, the circuit
+    breaker paused it, and Cobalt answered some reels with only the cover
+    image. The strict pass refused it — and the lenient pass then sent the
+    cover as a photo, which looks like success while the video is missing.
+    """
+
+    def test_an_image_is_refused_even_in_the_lenient_pass(self):
+        src = read("sdp/downloaders.py")
+        block = src[src.index("async def send_media"):]
+        block = block[:block.index("media.append(InputMediaPhoto(media=FSInputFile(path)))\n                        ok = False")]
+        self.assertRegex(block, r"if strict or video_only:",
+                         "a picture for a reel slips through when strict is off")
+
+    def test_cobalt_marks_video_links_as_video_only(self):
+        src = read("sdp/downloaders.py")
+        self.assertRegex(src, r"video_only\s*=\s*expects_video")
+
+    def test_the_photo_fallback_skips_video_links(self):
+        src = read("bot.py")
+        self.assertRegex(src, r"photos\s*=\s*\[\]\s*if\s*_expects_video\(dl_url\)")
+
+    def test_reels_count_as_video_links(self):
+        for url in ("https://www.instagram.com/reel/DdukqwJA5To/",
+                    "https://www.youtube.com/shorts/abc"):
+            with self.subTest(url=url):
+                self.assertTrue(BOT._expects_video(url))
+        self.assertFalse(BOT._expects_video("https://www.instagram.com/p/Dcju7p5j0UZ/"),
+                         "photo posts must still reach the photo path")
 
 
 class TestPhotoPosts(unittest.TestCase):
@@ -168,16 +200,16 @@ class TestPhotoPosts(unittest.TestCase):
 
     def test_the_dump_ignores_the_no_formats_error(self):
         """Without this flag the same error stops the metadata dump as well."""
-        src = read("bot.py")
+        src = read("sdp/downloaders.py")
         block = src[src.index("async def ytdlp_photos"):]
-        block = block[:block.index("def _best_image")]
+        block = block[:block.index("async def fetch_title")]
         self.assertIn("--ignore-no-formats-error", block)
         self.assertIn("--dump-single-json", block)
 
     def test_photos_are_only_a_last_resort(self):
         """Videos must keep going the video way — this runs after everyone failed."""
         src = read("bot.py")
-        block = src[src.index("        if COBALT_FALLBACK_URL"):]
+        block = src[src.index('        if (await registry.run("cobalt_secondary"'):]
         block = block[:block.index('return "fail", source')]
         self.assertLess(block.index("ytdlp_photos(dl_url)"), block.index('"cant_video"'),
                         "the bot gives up before it looks for photos")

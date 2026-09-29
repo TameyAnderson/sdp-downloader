@@ -2,7 +2,8 @@
 
 <p><a href="README.md">English</a> · <b>Українська</b></p>
 
-Стандартна бібліотека Python, без pytest і зайвих залежностей.
+Основний повний запуск із кореня: `uv sync --locked`, потім `uv run coverage run -m pytest -q`.
+Він охоплює unittest, pytest-asyncio та Hypothesis. Старий unittest-запуск нижче — лише частина перевірок.
 
 ```bash
 cd tests
@@ -37,8 +38,8 @@ printf '#!/bin/sh\nsh tests/run.sh || { s=$?; [ "$s" = 2 ] && exit 0; echo "те
 ### Перевірки мініапки в браузері (необов’язкові)
 
 Спершу виконай `npm ci` і `npm run build` у корені проєкту: тести завантажують
-справжню збірку Material Web, а не підставні компоненти. З установленими Node.js, `playwright` і його Chromium запусти
-`node tests/miniapp-ui.cjs` з кореня проєкту. Змінна `PLAYWRIGHT_CHANNEL=msedge`
+справжню збірку React/Material, а не підставні компоненти. З установленими Node.js, `playwright` і його Chromium запусти
+`npm run test:ui` з кореня проєкту; `npm run test:unit` перевіряє компоненти. Змінна `PLAYWRIGHT_CHANNEL=msedge`
 дозволяє використати встановлений Edge. Ці окремі тести перехоплюють усі мережеві
 запити й не звертаються до Telegram чи робочого бота. Перевіряють теми, адаптивність,
 клавіатуру, переклади, запити завантаження/налаштувань, помилки й порожні списки.
