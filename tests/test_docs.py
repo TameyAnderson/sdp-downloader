@@ -80,7 +80,9 @@ class TestBilingualDocs(unittest.TestCase):
         import subprocess
         tracked = subprocess.run(["git", "ls-files", "docs"], cwd=str(ROOT),
                                  capture_output=True, text=True).stdout.split()
-        stray = [f for f in tracked if not f.endswith(".png")]
+        # The before/after page for the 2.0 redesign is public, not a note.
+        public_pages = {"docs/DESIGN_COMPARISON.md"}
+        stray = [f for f in tracked if not f.endswith(".png") and f not in public_pages]
         self.assertFalse(stray, "something stray got into docs/: %s" % stray)
 
 
@@ -139,6 +141,7 @@ class TestRepoIsClean(unittest.TestCase):
     ALLOWED_ROOT = {
         "bot.py", "index.html", "requirements.txt", "Dockerfile", "entrypoint.sh",
         "package.json", "package-lock.json",  # Material Web build and pinned dependencies
+        "tsconfig.json",  # TypeScript settings for the React Mini App
         "pyproject.toml", "uv.lock", ".pre-commit-config.yaml",
         "requirements.lock",
         "docker-compose.yml", "docker-compose.lite.yml",
