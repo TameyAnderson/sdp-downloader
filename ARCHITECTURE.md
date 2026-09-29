@@ -6,10 +6,52 @@ The full path a link takes: from the message to the finished file.
 
 ## Persistent jobs and operational limits
 
+The first modularization stage introduces `sdp/models.py` (API/settings models),
+`sdp/queue.py` (injected-limit scheduling), `sdp/cookie_format.py` (cookie parsing
+and lifetime policy), `sdp/failures.py` (error classification),
+`sdp/media_metadata.py` (photo metadata), and `sdp/engines.py` (engine contracts).
+The engine registry handles video, audio, stories, carousel and secondary Cobalt
+dispatch; callbacks preserve existing cache and upload behavior. Adapters do not
+swallow delivery errors. Pure components do not import the entry point.
+
+The second stage adds `sdp/migrations.py` (unchanged SQLite schema history),
+`sdp/database.py` (connections, job persistence/history, statistics and restore),
+and `sdp/process_runtime.py` (child lifetimes, cancellation and private cookie
+snapshots). Database instances own their connection state; paths and limits are
+injected. Thin compatibility functions remain in `bot.py`; the database format
+does not change.
+
+The third stage adds `sdp/access.py` (access policy and setting conversion),
+`sdp/settings.py` (settings and chat-list persistence), and `sdp/web_auth.py`
+(initData signature validation and private-chat delivery for the Mini App).
+Access decisions consume an explicit state snapshot, not database internals.
+Unreadable settings still fail closed for everyone except the administrator.
+
+The final three agreed blocks are extracted too:
+
+- `sdp/http_routes.py`: HTTP routes, request authorization, rate limiting and server startup.
+- `sdp/telegram_handlers.py`: commands/messages and registration in the original
+  order, including cookie intake and database restore handling.
+- `sdp/downloaders.py`: concrete yt-dlp/Cobalt/Tikwm calls, media fetching,
+  validation, metadata and delivery.
+
+Components receive explicit `Dependencies`: service functions and current-state
+providers. They never import `bot.py`, use `exec`, or receive a globals dictionary.
+State is read at request time so changed settings and maintenance admission are
+not frozen when components are created. `bot.py` still owns configuration, state,
+job coordination and delegating compatibility functions; it is not yet a minimal
+launcher. Local pre-refactor backups live under ignored `backups/`, outside the Docker image.
+
 Full mode stores jobs and cookie upload fingerprints in SQLite on `/data`.
-Keep that volume across redeploys. Interrupted jobs require manual retry;
-the bot never blindly resends after restart. Cookie expiry is an estimate,
+Keep that volume across redeploys. The queue rotates users and preserves FIFO
+within each user. Private `queued` jobs resume after restart with access rechecked.
+Other stages, uncertain deliveries and groups require manual retry; user-cancelled
+jobs never resume. Cookie expiry is an estimate,
 not an online session-health check.
+Scheduled refresh is due at most 90 days after the persisted upload time,
+or sooner at the file expiry. This is bot policy, not a service guarantee.
+Unknown legacy upload dates do not start a new countdown.
+Database restore refuses unfinished jobs and pauses new job admission while running.
 
 New job API contracts live in [frontend/openapi.json](frontend/openapi.json).
 History uses signed Telegram initData and private ownership checks. Pass both
@@ -21,7 +63,16 @@ New history does not import legacy statistics, and its UI is deferred.
 `SDP_FFMPEG_CONCURRENCY=2` and `SDP_DISK_RESERVE_MB=64` bound resource use.
 Failed single-file uploads can be retained for `SDP_RETENTION_SECONDS=3600`
 under a total `SDP_RETENTION_MAX_MB=512` cap; zero retention disables this.
-Albums are not retained. Disk admission reservations are not file-size guarantees.
+Albums retain only the remainder after successfully delivered groups. Uncertain
+delivery of the current group still requires confirmation before retry.
+Disk admission reservations are not file-size guarantees.
+
+Admins can run `/cookies check` in private chat for an online Instagram check,
+not an all-platform check. Results distinguish `valid`, `invalid`,
+`challenge_required`, `rate_limited`, `unknown` and `unsupported`.
+Checks are cached for 15 minutes and forgotten on restart. Network blocks do
+not imply revoked sessions. A fixed Instagram endpoint is used without redirects;
+neither cookie values nor the account username are included in check results.
 
 Runtime dependencies are pinned in `requirements.lock`; `uv.lock` includes
 development tools. CI checks tests, browser fixtures, contracts and known

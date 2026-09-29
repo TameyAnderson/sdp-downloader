@@ -122,11 +122,15 @@ Mini App і ліміт 2 ГБ вмикаються профілями — див
 
 ### Панель (Mini App)
 
-Офіційні компоненти `@material/web`: м’ятно-бірюзова палітра Material 3, делікатні
-градієнтні акценти, перемикачі, окреслені поля. Світла, темна й автоматична тема за Telegram
+React + TypeScript і Motion: м’ятно-бірюзова палітра Material 3, делікатні
+градієнтні акценти, семантичні контролі та індикатори Material Web. Світла, темна й автоматична тема за Telegram
 (або системною темою у браузері). Вибір теми зберігається на пристрої.
 На вузьких екранах навігація внизу, на широких — збоку.
-Прев’ю, завантаження, історія, статистика й адміністративні налаштування збережені.
+Три екрани: Головна, Історія, Налаштування. Активність — на головній, статистика —
+в адміністративних налаштуваннях. Чернетка й прокручування зберігаються між переходами.
+Історія підтримує пошук, фільтри, скасування та безпечний повтор.
+TanStack Query керує серверними даними, Zod перевіряє відповіді.
+Дивись [інструкцію фронтенду](frontend/README.md): Vite, ізольоване демо MSW і тести.
 
 Docker автоматично збирає інтерфейс окремим етапом із Node.js; у робочому образі
 бота Node немає. Компоненти віддаються локально через `/assets/material.js`, без CDN.
@@ -139,35 +143,37 @@ Docker автоматично збирає інтерфейс окремим е�
 Material Web перебуває в режимі підтримки: це вебінтерфейс M3 з акцентами за мотивами
 Expressive, а не повний набір Android Expressive чи Jetpack Compose.
 
+Новий інтерфейс англійською з ізольованими тестовими даними — без справжніх акаунтів чи cookies.
+
 <table>
 <tr>
-<td width="33%"><img src="docs/07-preview.png" alt="Авто-прев'ю перед завантаженням"></td>
-<td width="33%"><img src="docs/03-stats.png" alt="Статистика"></td>
-<td width="33%"><img src="docs/04-settings.png" alt="Налаштування"></td>
+<td width="33%"><img src="docs/miniapp-home-light-en.png" alt="Головна у світлій темі"></td>
+<td width="33%"><img src="docs/miniapp-home-dark-en.png" alt="Головна у темній темі"></td>
+<td width="33%"><img src="docs/miniapp-history-light-en.png" alt="Історія завантажень"></td>
 </tr>
 <tr>
-<td align="center"><sub>Авто-прев'ю: назва, тривалість і розмір ще до завантаження</sub></td>
-<td align="center"><sub>Статистика за джерелами й чатами</sub></td>
-<td align="center"><sub>Налаштування наживо — без перезапуску</sub></td>
+<td align="center"><sub>Завантаження й прогрес · світла тема</sub></td>
+<td align="center"><sub>Material 3 · темна тема</sub></td>
+<td align="center"><sub>Історія з пошуком і фільтрами статусів</sub></td>
 </tr>
 </table>
 
 <table>
 <tr>
-<td width="33%"><img src="docs/05-history.png" alt="Історія з повтором у один тап"></td>
-<td width="33%"><img src="docs/06-cookies.png" alt="Картка стану cookies"></td>
-<td width="33%"><img src="docs/08-notify.png" alt="Сповіщення про оновлення"></td>
+<td width="33%"><img src="docs/miniapp-history-details-en.png" alt="Деталі помилки та повтор"></td>
+<td width="33%"><img src="docs/miniapp-settings-light-en.png" alt="Налаштування оформлення й адміністратора"></td>
+<td width="33%"><img src="docs/miniapp-cookies-light-en.png" alt="Стан оновлення cookies"></td>
 </tr>
 <tr>
-<td align="center"><sub>Історія з розміром, мініатюрою і повтором у тап</sub></td>
-<td align="center"><sub>Cookies: скільки днів лишилось, одним поглядом</sub></td>
-<td align="center"><sub>Сам скаже, коли вийде нова версія</sub></td>
+<td align="center"><sub>Деталі завдання та повторна спроба</sub></td>
+<td align="center"><sub>Оформлення, мова й керування ботом</sub></td>
+<td align="center"><sub>Cookies: орієнтовний термін оновлення, не гарантія чинності</sub></td>
 </tr>
 </table>
 
 <p align="center">
-  <img src="docs/02-progress.png" alt="Живий прогрес зі швидкістю та ETA" width="60%"><br>
-  <sub>Живий прогрес: відсотки, швидкість, час до кінця</sub>
+  <img src="docs/miniapp-desktop-dark-en.png" alt="Десктопна мініапка з бічною навігацією" width="100%"><br>
+  <sub>Адаптивний десктопний вигляд із бічною навігацією</sub>
 </p>
 
 - Прогрес-бари з відсотками, швидкістю й часом до кінця.

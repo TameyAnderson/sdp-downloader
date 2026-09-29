@@ -128,11 +128,15 @@ then **Deploy the stack**.
 
 ### The panel (Mini App)
 
-Official `@material/web` components with a mint/teal Material 3 palette, subtle
-gradient accents, switches, outlined fields, and light/dark themes. Auto follows
+React + TypeScript, Motion and a mint/teal Material 3 palette, subtle
+gradient accents, semantic controls, Material Web progress, and light/dark themes. Auto follows
 Telegram (or the system theme in a browser). Theme choice is saved on the device.
 Compact screens use bottom navigation; wider windows use a side rail.
-The existing preview, download, history, statistics and admin controls remain available.
+Home, History and Settings replace the old four-tab layout. Active jobs stay on
+Home; statistics live inside administrator settings. Drafts and scroll positions
+survive navigation. History supports search, filters, cancellation and safe retry.
+TanStack Query manages server data; Zod validates responses. See [frontend guide](frontend/README.md)
+for the Vite development server, isolated MSW demo and testing commands.
 
 Docker builds the frontend automatically in a separate Node.js stage; Node is not
 included in the running bot image. Components are served locally at `/assets/material.js`,
@@ -145,35 +149,37 @@ connected. Keep `index.html` and the adjacent `static/` directory together.
 Material Web is maintenance-only: this is an M3 web UI with Expressive-inspired
 accents, not the full Android Expressive component suite or Jetpack Compose.
 
+The redesigned Mini App in English, captured with isolated sample data (no real accounts or cookies).
+
 <table>
 <tr>
-<td width="33%"><img src="docs/07-preview.png" alt="Auto preview before downloading"></td>
-<td width="33%"><img src="docs/03-stats.png" alt="Statistics"></td>
-<td width="33%"><img src="docs/04-settings.png" alt="Settings"></td>
+<td width="33%"><img src="docs/miniapp-home-light-en.png" alt="Download and progress in light theme"></td>
+<td width="33%"><img src="docs/miniapp-home-dark-en.png" alt="Download and progress in dark theme"></td>
+<td width="33%"><img src="docs/miniapp-history-light-en.png" alt="Download history"></td>
 </tr>
 <tr>
-<td align="center"><sub>Auto preview: title, duration and size before you download</sub></td>
-<td align="center"><sub>Statistics by source and by chat</sub></td>
-<td align="center"><sub>Live settings — no restart</sub></td>
+<td align="center"><sub>Download and live progress · light</sub></td>
+<td align="center"><sub>Material 3 · dark</sub></td>
+<td align="center"><sub>History with search and status filters</sub></td>
 </tr>
 </table>
 
 <table>
 <tr>
-<td width="33%"><img src="docs/05-history.png" alt="History with one-tap repeat"></td>
-<td width="33%"><img src="docs/06-cookies.png" alt="Cookies status card"></td>
-<td width="33%"><img src="docs/08-notify.png" alt="Update notification"></td>
+<td width="33%"><img src="docs/miniapp-history-details-en.png" alt="Failed download details and retry"></td>
+<td width="33%"><img src="docs/miniapp-settings-light-en.png" alt="Appearance and administrator settings"></td>
+<td width="33%"><img src="docs/miniapp-cookies-light-en.png" alt="Cookie refresh status"></td>
 </tr>
 <tr>
-<td align="center"><sub>History with size, thumbnail and one-tap repeat</sub></td>
-<td align="center"><sub>Cookies: days left, at a glance</sub></td>
-<td align="center"><sub>It tells you when a new version is out</sub></td>
+<td align="center"><sub>Job details and retry</sub></td>
+<td align="center"><sub>Appearance, language and administrator controls</sub></td>
+<td align="center"><sub>Cookies: estimated refresh date, not guaranteed validity</sub></td>
 </tr>
 </table>
 
 <p align="center">
-  <img src="docs/02-progress.png" alt="Live progress with speed and ETA" width="60%"><br>
-  <sub>Live progress: percentage, speed, time left</sub>
+  <img src="docs/miniapp-desktop-dark-en.png" alt="Desktop Mini App with navigation rail" width="100%"><br>
+  <sub>Adaptive desktop layout with a navigation rail</sub>
 </p>
 
 - Progress bars with percentage, speed and time left.
