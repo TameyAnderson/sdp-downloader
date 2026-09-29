@@ -168,9 +168,15 @@ const check = (value, message) => {
     );
     await page.locator("#url").fill("https://youtu.be/test");
     await nav("Історія").click();
+    // History loads over the network: wait for it instead of checking at once,
+    // otherwise a slower machine (CI) sees an empty list.
+    await page
+      .getByText("A video <safe>", { exact: true })
+      .waitFor({ state: "visible", timeout: 10000 })
+      .catch(() => {});
     check(
       await page.getByText("A video <safe>", { exact: true }).isVisible(),
-      "history renders safely",
+      "history renders safely" + (errors.length ? ": " + errors.join("; ") : ""),
     );
     await page.getByText("A video <safe>", { exact: true }).click();
     await Promise.all([
@@ -183,6 +189,7 @@ const check = (value, message) => {
       "draft survives navigation",
     );
     await page.getByRole("button", { name: "MP3", exact: true }).click();
+    await page.getByLabel("Бітрейт").waitFor({ timeout: 10000 }).catch(() => {});
     check(await page.getByLabel("Бітрейт").isVisible(), "audio controls only");
     await page.getByLabel("Бітрейт").selectOption("192");
     await page.locator("#go").click();
