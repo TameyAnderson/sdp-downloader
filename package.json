@@ -1,18 +1,42 @@
 {
   "name": "sdp-miniapp",
-  "version": "1.4.2",
+  "version": "2.0.0",
   "private": true,
   "scripts": {
-    "build": "node frontend/build.mjs",
-    "test:ui": "node tests/miniapp-ui.cjs",
+    "build": "tsc --noEmit && vite build --config frontend/vite.config.ts",
+    "dev": "vite --config frontend/dev.config.ts --host 127.0.0.1",
+    "demo:prepare": "msw init frontend/public --save",
+    "test:unit": "vitest run --config frontend/vitest.config.ts",
+    "test:ui": "node tests/redesign-ui.cjs",
+    "screenshots": "npm run build && node tests/screenshots-miniapp.cjs",
     "api:types": "openapi-typescript frontend/openapi.json -o frontend/api-types.d.ts"
   },
   "dependencies": {
-    "@material/web": "2.5.0"
+    "@material/web": "2.5.0",
+    "@tanstack/react-query": "^5.103.1",
+    "motion": "^13.4.0",
+    "react": "^19.3.0",
+    "react-dom": "^19.3.0",
+    "zod": "^4.6.5"
   },
   "devDependencies": {
+    "@axe-core/playwright": "^4.13.0",
     "@playwright/test": "^1.63.0",
-    "esbuild": "0.28.2",
-    "openapi-typescript": "^7.13.0"
+    "@testing-library/dom": "^10.4.2",
+    "@testing-library/react": "^16.3.3",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "axe-core": "^4.13.0",
+    "jsdom": "^29.1.1",
+    "msw": "^2.15.0",
+    "openapi-typescript": "^7.13.0",
+    "typescript": "^5.9.3",
+    "vite": "^8.3.0",
+    "vitest": "^5.0.1"
+  },
+  "msw": {
+    "workerDirectory": [
+      "frontend/public"
+    ]
   }
 }
