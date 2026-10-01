@@ -14,7 +14,8 @@
 <p align="center">
   <a href="../../actions/workflows/ci.yml"><img src="../../actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <img src="https://img.shields.io/badge/python-3.12-blue" alt="Python 3.12">
-  <img src="https://img.shields.io/badge/aiogram-3.30-blue" alt="aiogram">
+  <a href="../../releases/latest"><img src="https://img.shields.io/github/v/release/TameyAnderson/sdp-downloader" alt="Latest release"></a>
+  <img src="https://img.shields.io/badge/aiogram-3.31-blue" alt="aiogram">
   <img src="https://img.shields.io/badge/license-MIT-green" alt="MIT">
   <a href="../../pkgs/container/sdp-downloader"><img src="https://img.shields.io/badge/ghcr.io-image-blue?logo=docker&logoColor=white" alt="GHCR"></a>
 </p>
@@ -29,6 +30,11 @@ what you download.
   <img src="docs/01-group.png" alt="The bot answering a link in a group" width="70%">
 </p>
 
+> **2.0 — the big rework.** The panel is rebuilt from scratch on React and
+> Material 3, downloads go through a persistent queue that survives restarts,
+> and the history lets you search, cancel and retry jobs. Before and after:
+> [docs/DESIGN_COMPARISON.md](docs/DESIGN_COMPARISON.md).
+
 ## Why not just another downloader bot
 
 **It doesn't send broken files.** Three engines with distinct roles (`yt-dlp`,
@@ -39,8 +45,8 @@ longer than half a second, does it decode, does it have audio. Whatever fails
 never reaches the user.
 
 **You run it from your phone.** The Mini App is not a showcase: live progress
-bars with percentages and ETA, statistics, allow lists, cookies and 25 settings
-that change **on the fly**, without restarting the container.
+with percentage and ETA, a searchable history with retry, allow lists, cookies
+and settings that apply **on the fly**, without restarting the container.
 
 **It takes care of itself.** It watches for new versions of `yt-dlp`, aiogram,
 Cobalt and its own repository, reminds you to refresh cookies days before the
@@ -56,7 +62,7 @@ session expires, and restarts itself if it ever hangs.
 | What it downloads | short videos | + full YouTube, MP3, playlists, trimming, 1500+ sites |
 | File limit | 50 MB | **2 GB** |
 | Mini App | no | yes |
-| Writes to disk | **nothing** | SQLite: stats, settings, access lists |
+| Writes to disk | **nothing** | SQLite: queue, history, settings, access lists |
 | Managed via | environment variables | buttons in the panel |
 
 **Lite** is "drop it in a group and forget about it". **Full** is for when you
@@ -128,28 +134,13 @@ then **Deploy the stack**.
 
 ### The panel (Mini App)
 
-React + TypeScript, Motion and a mint/teal Material 3 palette, subtle
-gradient accents, semantic controls, Material Web progress, and light/dark themes. Auto follows
-Telegram (or the system theme in a browser). Theme choice is saved on the device.
-Compact screens use bottom navigation; wider windows use a side rail.
-Home, History and Settings replace the old four-tab layout. Active jobs stay on
-Home; statistics live inside administrator settings. Drafts and scroll positions
-survive navigation. History supports search, filters, cancellation and safe retry.
-TanStack Query manages server data; Zod validates responses. See [frontend guide](frontend/README.md)
-for the Vite development server, isolated MSW demo and testing commands.
+Three screens: **Home**, **History** and **Settings**. Material 3 in a
+mint/teal palette, light and dark themes (Auto follows Telegram), bottom
+navigation on a phone and a side rail on a wide window. What you typed and
+where you scrolled survive switching screens. Statistics live inside the
+administrator settings.
 
-Docker builds the frontend automatically in a separate Node.js stage; Node is not
-included in the running bot image. Components are served locally at `/assets/material.js`,
-not from a CDN. For a non-Docker installation, use Node.js 22+ and run `npm ci`
-then `npm run build` before starting the bot. Keep `static/` beside `index.html`
-(also when overriding `INDEX_HTML_PATH`). Rebuild after frontend dependency changes.
-After building, double-click `index.html` to preview it locally in a browser.
-Themes and navigation work without the bot; data and saving settings are not
-connected. Keep `index.html` and the adjacent `static/` directory together.
-Material Web is maintenance-only: this is an M3 web UI with Expressive-inspired
-accents, not the full Android Expressive component suite or Jetpack Compose.
-
-The redesigned Mini App in English, captured with isolated sample data (no real accounts or cookies).
+Screenshots are taken with demo data — no real accounts, chats or cookies.
 
 <table>
 <tr>
@@ -182,15 +173,24 @@ The redesigned Mini App in English, captured with isolated sample data (no real 
   <sub>Adaptive desktop layout with a navigation rail</sub>
 </p>
 
-- Progress bars with percentage, speed and time left.
-- History with file size, real thumbnail and **one-tap re-download**.
+- Progress with percentage, speed and time left.
+- History with search, status filters, cancel and **retry**. If the previous
+  attempt may already have reached the chat, it asks first, so you don't get
+  the file twice.
 - Auto preview: paste a link and immediately see the title, duration and size.
-- Every setting live: 19 numeric knobs and 6 switches.
+- Every setting applies immediately — no restart.
 - Database backup with a single button — the file arrives in your chat.
 - Ukrainian and English, switchable on the fly.
 
 ### Reliability
 
+- **A persistent queue.** Jobs are stored in SQLite and users take turns, so
+  one person with ten links doesn't block everyone else. After a restart,
+  queued private jobs continue on their own; interrupted ones wait in History
+  for a retry.
+- **A reel never arrives as a still picture.** If an engine returns only the
+  cover image for a video link, it counts as a failure and the next engine is
+  tried.
 - Telegram rate limit (429) handled with waiting and retries, plus per-chat throttle.
 - Abuse limits: links per message, parallel downloads per user and in total.
 - `/health` + Docker healthcheck + `autoheal` — a stuck bot restarts itself.
@@ -244,23 +244,19 @@ validates the file, stores it with `600` permissions and deletes your message.
 The panel shows the state: days left, which keys, when it was updated. The bot
 reminds you in advance. In Lite the file is only mounted from the host.
 
-Cookie upload dates now live in the persistent database, not in file timestamps.
-Restarting/redeploying or uploading identical content does not reset the date.
-For pre-existing files without metadata the date is unknown. The countdown is
-an estimate from authentication-cookie expiry fields, not proof of a valid login.
-Each yt-dlp process uses a private disposable cookie copy and cannot rewrite the
-uploaded source file. Deleting cookies also clears the Cobalt export.
+The countdown is an estimate from the cookies' expiry dates, not proof that
+Instagram still accepts the session: it can log the account out at any time.
+If Instagram links suddenly start failing, log into that account in a browser,
+pass any check it asks for and send the bot a fresh `cookies.txt`.
+`/cookies check` shows whether the session is alive.
 
 > **A cookies file is a key to the account**: it logs in without a password or
 > 2FA. Use a **separate** account, never your main one, and never commit that
 > file — `.gitignore` already covers every common name.
 
-Stories require an Instagram `sessionid` cookie and must be visible to that
-account. If a story fails, first open it in the logged-in browser used for the
-export, then refresh the bot's cookies. A future expiry date does not prove the
-session is still accepted by Instagram. `#HttpOnly_` cookies are supported.
-Stories use yt-dlp directly; an access denial is not retried at lower qualities
-or through Cobalt.
+**Stories** need a `sessionid` cookie, and the story must be visible to that
+account. If one fails, open it in the browser you exported the cookies from,
+then refresh the bot's cookies.
 
 ### Large files (up to 2 GB)
 
@@ -281,18 +277,18 @@ Full compose file. When upgrading an older stack, recreate **both** services
 with the updated configuration; restarting only the bot does not apply new
 server environment variables. Do not delete the volumes.
 
-The bot image runs as UID **101**, matching the bundled Telegram API image.
-Telegram creates private files (0600) and directories (0750), so the previous
-bot UID 10001 could not read attachments even with the correct shared volume.
-To apply this fix, rebuild/pull the updated **bot image** and recreate
-`video-bot`; a restart of the old image is not enough. Its startup migrates
-`/data` and the optional `/cookies` export volume ownership automatically.
-Keep the Telegram mount read-only and do not
-apply `chmod 777`. Custom Telegram API images must use a matching file-owner UID.
+<details>
+<summary>The bot doesn't see files you send it (e.g. cookies.txt)</summary>
 
-A relative
-`documents/file_*.txt` path followed by HTTP 404 usually means local mode is
-missing; an unavailable absolute path points to the shared mount or permissions.
+- A relative `documents/file_*.txt` path with HTTP 404 — local mode
+  (`TELEGRAM_LOCAL`) is off.
+- An absolute path that can't be read — the shared volume or permissions.
+  The bot runs as UID **101**, the same as the bundled Telegram API image; a
+  custom Telegram API image must use the same UID. Don't `chmod 777`.
+- After upgrading from an old version, pull the new image and recreate
+  `video-bot` — a plain restart of the old image is not enough.
+
+</details>
 
 The `logOut` call moves your bot from Telegram's cloud servers to your own.
 It is a one-way switch: to go back you would have to `logOut` from the local
@@ -342,7 +338,8 @@ or an ARM VPS works the same.
 |---|---|
 | `:latest` | the newest release — appears when a `v*` tag is pushed |
 | `:edge` | whatever is on `main` right now, rebuilt on every push |
-| `:v1.0` | a fixed version that never moves under you |
+| `:2.0` | the 2.0 line — picks up 2.0.x fixes, never jumps to 2.1 |
+| `:v2.0.0` | one exact version that never moves under you |
 
 Set `SDP_IMAGE` to switch without editing the compose file — useful in
 Portainer, where a stack deployed from Git cannot be edited inline:
@@ -362,16 +359,26 @@ The engine chains, verification steps and containers are described in
 
 ## Development
 
+Python 3.12 and [uv](https://docs.astral.sh/uv/) for the bot, Node.js 22+ for
+the panel:
+
 ```bash
-cd tests && python -m unittest discover -s . -p "test_*.py" -v
+uv sync --locked
+uv run pytest -q            # bot tests
+
+npm ci
+npm run build               # builds the panel into static/
+npm run test:unit           # panel unit tests
+npm run test:ui             # browser checks (Playwright)
 ```
 
-Contribution guidelines are in [CONTRIBUTING.md](CONTRIBUTING.md).
+CI runs all of this on every push — details in [tests/README.md](tests/README.md).
+The panel's dev server, demo mode and screenshot script are described in the
+[frontend guide](frontend/README.md). Docker builds the panel by itself; without
+Docker run `npm run build` before starting the bot and keep `static/` next to
+`index.html`.
 
-51 tests on the standard library, no dependencies: link detection, live
-settings, LITE mode, bilingual completeness, deployment configs and secret
-scanning. CI runs the same on every push — details in
-[tests/README.md](tests/README.md).
+Contribution guidelines are in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Security
 
@@ -398,7 +405,8 @@ things are locked down by default. None of them need configuring.
 ## Limitations
 
 - Telegram does not let bots send files > 50 MB (or > 2 GB with a local Bot API).
-- Instagram sometimes refuses anonymous requests from any address — cookies fix that.
+- Instagram sometimes refuses requests without a login — cookies help, but
+  Instagram can log that session out, and then they need refreshing.
 - TikTok photo carousels rely on the public tikwm API; if it disappears, that
   particular feature goes with it.
 - A proxy does not solve Instagram problems: the refusals come from the missing
