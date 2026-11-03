@@ -45,25 +45,84 @@ def strip_volatile_cookies(text):
     return "\n".join(kept).rstrip("\n") + "\n", dropped
 
 
+def _cookie_line(line):
+    """One Netscape line -> (httponly, [7 fields]) or None if it is not usable.
+
+    Lenient like yt-dlp's own reader: case-insensitive TRUE/FALSE and extra
+    trailing fields are accepted. Whitespace-only and comment lines are the
+    caller's business.
+    Поблажливо, як власний читач yt-dlp: TRUE/FALSE без огляду на регістр і
+    зайві поля в кінці приймаються.
+    """
+    httponly = line.startswith("#HttpOnly_")
+    if httponly:
+        line = line[len("#HttpOnly_"):]
+    parts = line.split("\t")
+    if len(parts) < 7:
+        return None
+    parts = parts[:7]
+    parts[1], parts[3] = parts[1].strip().upper(), parts[3].strip().upper()
+    if parts[1] not in {"TRUE", "FALSE"} or parts[3] not in {"TRUE", "FALSE"}:
+        return None
+    if not parts[0].strip() or not parts[5]:
+        return None
+    if not parts[2].startswith("/"):
+        parts[2] = "/" + parts[2]
+    try:
+        parts[4] = str(int(float(parts[4] or 0)))
+    except (TypeError, ValueError):
+        return None
+    return httponly, parts
+
+
+def _cookie_lines(text):
+    """(line number, httponly, fields | None) for every non-comment line."""
+    text = (text or "").lstrip("﻿")
+    for no, line in enumerate(text.splitlines(), 1):
+        line = line.rstrip("\r\n")
+        if not line.strip() or (line.lstrip().startswith("#")
+                                and not line.startswith("#HttpOnly_")):
+            continue
+        parsed = _cookie_line(line)
+        yield no, parsed
+
+
+def normalize_cookies_txt(text):
+    """A clean Netscape file: BOM, broken lines and odd casing removed.
+
+    Python's MozillaCookieJar refuses a whole file over one bad line, so the
+    stored copy is rebuilt from the lines that parse.
+    MozillaCookieJar у Python відкидає весь файл через один битий рядок,
+    тож збережена копія збирається з рядків, що парсяться.
+    """
+    out = ["# Netscape HTTP Cookie File"]
+    for _, parsed in _cookie_lines(text):
+        if parsed is None:
+            continue
+        httponly, parts = parsed
+        out.append(("#HttpOnly_" if httponly else "") + "\t".join(parts))
+    return "\n".join(out) + "\n"
+
+
 def parse_cookies_txt(text):
-    """Validate a Netscape cookies file. Returns (ok, summary) — never logs values."""
-    rows, bad = [], 0
-    for line in text.splitlines():
-        line = line.rstrip("\n")
-        if line.startswith("#HttpOnly_"):
-            line = line[len("#HttpOnly_"):]
-        if not line.strip() or line.lstrip().startswith("#"):
-            continue
-        parts = line.split("\t")
-        if (len(parts) != 7 or parts[1] not in {"TRUE", "FALSE"}
-                or parts[3] not in {"TRUE", "FALSE"} or not parts[2].startswith("/")):
+    """Validate a Netscape cookies file. Returns (ok, summary) — never logs values.
+
+    One broken line no longer rejects the whole file (yt-dlp skips such lines
+    too); it is counted and the first one is reported, so the owner can fix it.
+    Один битий рядок більше не відкидає весь файл (yt-dlp теж такі пропускає);
+    їх пораховано, а перший названо, щоб власник міг виправити.
+    """
+    rows, bad, first_bad = [], 0, None
+    for no, parsed in _cookie_lines(text):
+        if parsed is None:
             bad += 1
+            first_bad = first_bad or no
             continue
+        parts = parsed[1]
         rows.append((parts[0], parts[4], parts[5], parts[6]))
     if not rows:
-        return False, {"reason": "empty"}
-    if bad:
-        return False, {"reason": "malformed"}
+        return False, {"reason": "malformed" if bad else "empty",
+                       "bad_lines": bad, "first_bad_line": first_bad}
     domains, names, soonest, soonest_key = set(), set(), None, None
     services = {}
     now = time.time()
@@ -92,7 +151,8 @@ def parse_cookies_txt(text):
             soonest, soonest_key = e, name
     have = [k for k in _COOKIE_KEYS if k in names]
     if not have:
-        return False, {"reason": "no_auth", "domains": sorted(domains)}
+        return False, {"reason": "no_auth", "domains": sorted(domains),
+                       "count": len(rows), "bad_lines": bad, "first_bad_line": first_bad}
     # Round UP: 23 hours left is still "1 day", not "expired".
     if soonest:
         secs = soonest - now
@@ -113,6 +173,8 @@ def parse_cookies_txt(text):
         "expires": soonest,
         "expires_key": soonest_key,
         "services": services,
+        "bad_lines": bad,
+        "first_bad_line": first_bad,
     }
 
 
@@ -168,8 +230,14 @@ def cookie_lifetime(info, uploaded_at):
     file_expires = info.get("expires")
     deadline = uploaded_at + 90 * 86400 if uploaded_at is not None else None
     expires = min(file_expires, deadline) if file_expires and deadline else deadline
-    # Unknown age must not invent a new 90-day countdown after an upgrade.
-    if deadline is None and file_expires and file_expires <= time.time():
+    # Unknown age must not invent a new 90-day countdown after an upgrade —
+    # but the expiry written in the file itself is a fact, not an invention.
+    # A file mounted from the host has no upload date, and without this it
+    # never got a single reminder before the session died.
+    # Невідомий вік не має вигадувати новий 90-денний відлік — але строк,
+    # записаний у самому файлі, це факт. Змонтований з хоста файл не має
+    # дати завантаження, і без цього не отримував жодного нагадування.
+    if deadline is None and file_expires:
         expires = file_expires
     info.update(file_expires=file_expires, expires=expires,
                 days=max(0, math.ceil((expires - time.time()) / 86400)) if expires else None,

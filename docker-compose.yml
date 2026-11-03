@@ -55,9 +55,14 @@ services:
       COBALT_API_URL: ${COBALT_API_URL:-http://cobalt-api:9010}
       ENABLE_TIKWM: ${ENABLE_TIKWM:-1}
       MAX_FILE_SIZE_MB: ${MAX_FILE_SIZE_MB:-}
-      MAX_CONCURRENT_DOWNLOADS: ${MAX_CONCURRENT_DOWNLOADS:-8}
+      MAX_CONCURRENT_DOWNLOADS: ${MAX_CONCURRENT_DOWNLOADS:-4}
       MAX_HEIGHT: ${MAX_HEIGHT:-720}
       LONG_MAX_HEIGHT: ${LONG_MAX_HEIGHT:-2160}
+      PREFER_H264: ${PREFER_H264:-1}
+      YTDLP_PREFLIGHT: ${YTDLP_PREFLIGHT:-1}
+      JOB_RETENTION_DAYS: ${JOB_RETENTION_DAYS:-90}
+      EVENT_RETENTION_DAYS: ${EVENT_RETENTION_DAYS:-0}
+      DROP_PENDING_UPDATES: ${DROP_PENDING_UPDATES:-1}
       LONG_MIN_HEIGHT: ${LONG_MIN_HEIGHT:-1080}
       CONCURRENT_FRAGMENTS: ${CONCURRENT_FRAGMENTS:-5}
       VERIFY_MEDIA: ${VERIFY_MEDIA:-1}
@@ -98,7 +103,7 @@ services:
       # logOut = слати до 2 ГБ через локальний сервер (профіль bigfiles).
       TELEGRAM_API_URL: ${TELEGRAM_API_URL:-}
       WEBAPP_ENABLED: ${WEBAPP_ENABLED:-0}
-      WEBAPP_AUTH_TTL: ${WEBAPP_AUTH_TTL:-86400}
+      WEBAPP_AUTH_TTL: ${WEBAPP_AUTH_TTL:-7200}
 
       # --- engines and fallbacks / рушії та фолбеки ---
       COBALT_FALLBACK_URL: ${COBALT_FALLBACK_URL:-}
@@ -189,7 +194,11 @@ services:
   # з Portainer). Назовні порт публікувати не треба — бот ходить до нього
   # по внутрішній мережі Docker.
   cobalt-api:
-    image: ghcr.io/imputnet/cobalt:latest
+    # Pinned: :latest changed under a running bot with no record of what
+    # moved. The bot reports newer Cobalt releases to the admin — bump here.
+    # Зафіксовано: :latest мінявся під працюючим ботом без сліду. Бот сам
+    # повідомляє адміну про нові релізи Cobalt — оновлюй тут.
+    image: ${COBALT_IMAGE:-ghcr.io/imputnet/cobalt:11.7.1}
     container_name: cobalt-api
     restart: unless-stopped
     init: true
@@ -232,7 +241,9 @@ services:
   # bgutil-provider — генерує PO-токени для yt-dlp, щоб обходити YouTube-захист
   # ("Sign in to confirm you're not a bot" / 403). Внутрішній сервіс, порт 4416.
   bgutil-provider:
-    image: brainicism/bgutil-ytdlp-pot-provider:latest
+    # Same major as the bgutil-ytdlp-pot-provider plugin in uv.lock (2.x).
+    # Та сама мажорна версія, що й плагін bgutil-ytdlp-pot-provider в uv.lock (2.x).
+    image: ${BGUTIL_IMAGE:-brainicism/bgutil-ytdlp-pot-provider:2.0.2}
     container_name: bgutil-provider
     restart: unless-stopped
     init: true

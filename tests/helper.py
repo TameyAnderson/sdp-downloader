@@ -20,6 +20,9 @@ def load_bot(**env):
         "COOKIES_FILE": os.path.join(tmp, "cookies.txt"),
         "WEBAPP_ENABLED": "0",
         "GITHUB_REPO": "off",
+        # The preflight runs a real `yt-dlp -J`; tests that fake the download
+        # must not reach the network through it. Its own tests turn it on.
+        "YTDLP_PREFLIGHT": "0",
     }
     base.update({k: str(v) for k, v in env.items()})
 

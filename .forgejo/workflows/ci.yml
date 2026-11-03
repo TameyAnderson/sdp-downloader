@@ -1,0 +1,97 @@
+name: CI
+
+# Forgejo Actions. Forgejo reads .forgejo/workflows and then ignores
+# .github/workflows, so GitHub keeps its own copy and nothing runs twice.
+# Forgejo Actions. Forgejo читає .forgejo/workflows і тоді ігнорує
+# .github/workflows, тож GitHub має свою копію і нічого не запускається двічі.
+#
+# Runner: any Forgejo runner with the "docker" label (the default label of
+# forgejo-runner). The job runs inside node:22-bookworm; Python 3.12 comes from uv.
+# Раннер: будь-який Forgejo runner з міткою "docker" (типова мітка
+# forgejo-runner). Джоба йде всередині node:22-bookworm; Python 3.12 ставить uv.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+jobs:
+  tests:
+    name: Тести та перевірки
+    runs-on: docker
+    container:
+      image: node:22-bookworm
+    timeout-minutes: 30
+    env:
+      UV_PYTHON: "3.12"
+      UV_LINK_MODE: copy
+
+    steps:
+      - uses: https://code.forgejo.org/actions/checkout@v4
+
+      - name: uv
+        run: |
+          curl -LsSf https://astral.sh/uv/0.12.16/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+
+      - name: Залежності
+        run: uv sync --locked
+
+      - name: Перевірка Python та lock-файлу
+        run: |
+          uv run --locked ruff check bot.py sdp tests
+          uv export --locked --no-dev --no-emit-project --format requirements-txt --output-file requirements.lock
+          git config --global --add safe.directory "$PWD"
+          git diff --exit-code -- requirements.lock
+
+      - name: Компіляція Python
+        run: uv run --locked python -m compileall -q bot.py sdp tests
+
+      - name: Тести
+        run: |
+          apt-get update -qq && apt-get install -y -qq ffmpeg > /dev/null
+          uv run --locked coverage run -m pytest -q
+          uv run --locked coverage report
+
+      - name: Відомі вразливості Python-залежностей
+        run: uv run --locked pip-audit -r requirements.lock --no-deps --disable-pip
+
+      - name: Збірка React Mini App та компонентні тести
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+          npm run test:unit
+
+      - name: Контракт API
+        run: |
+          uv run --locked python scripts/export_openapi.py
+          npm run api:types
+          git diff --exit-code -- frontend/openapi.json frontend/api-types.d.ts
+
+      - name: Браузерні перевірки
+        run: |
+          npx playwright install --with-deps chromium
+          npm run test:ui
+
+      - name: Синтаксис JS у Mini App
+        run: |
+          uv run --locked python - <<'PY'
+          import re, pathlib
+          html = pathlib.Path("index.html").read_text(encoding="utf-8")
+          js = re.search(r"<script>(.*)</script>", html, re.S)
+          assert js, "не знайшов <script> в index.html"
+          pathlib.Path("/tmp/app.js").write_text(js.group(1), encoding="utf-8")
+          PY
+          node --check /tmp/app.js
+
+      - name: Обидва compose-стеки валідні
+        run: |
+          uv run --locked python - <<'PY'
+          import yaml
+          for f in ("docker-compose.yml", "docker-compose.lite.yml"):
+              data = yaml.safe_load(open(f, encoding="utf-8"))
+              assert "video-bot" in data["services"], f
+              print(f, "ok:", ", ".join(data["services"]))
+          PY

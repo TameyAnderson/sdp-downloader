@@ -136,12 +136,20 @@ Three engines with distinct roles — none duplicates another:
 ```
 TikTok /photo/  :  tikwm → Cobalt → yt-dlp
 TikTok video    :  yt-dlp → Cobalt
-Instagram / FB  :  [cookies?] yt-dlp → Cobalt
-                   [none]     Cobalt → yt-dlp
+Instagram       :  Cobalt → yt-dlp (yt-dlp gets public reels without sound)
+Facebook        :  [live FB login?] yt-dlp → Cobalt
+                   [otherwise]      Cobalt → yt-dlp
 YouTube         :  yt-dlp (+PO token, Deno) → Cobalt
 Spotify/Deezer  :  public oEmbed (title only) → YouTube search → audio
 All-in (rest)   :  yt-dlp
 ```
+
+**Quality:** the cap is the *short* side (`-S res:H`), so 720p of a vertical
+clip is 720x1280; H.264/AAC wins only between formats of the same resolution.
+One `yt-dlp -J` preflight picks the format of every rung offline, skips rungs
+known to be over the size limit and never fetches the same format twice.
+Cookies go to yt-dlp only when the file parses and the link's service login has
+not expired.
 
 **Two passes:**
 

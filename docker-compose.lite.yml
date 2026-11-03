@@ -56,6 +56,9 @@ services:
       # Quality cap. Above 720 makes little sense: the limit here is 50 MB.
       # Стеля якості. Вище 720 сенсу мало: ліміт Telegram тут 50 МБ.
       MAX_HEIGHT: ${MAX_HEIGHT:-720}
+      PREFER_H264: ${PREFER_H264:-1}
+      YTDLP_PREFLIGHT: ${YTDLP_PREFLIGHT:-1}
+      DROP_PENDING_UPDATES: ${DROP_PENDING_UPDATES:-1}
       # Bot message language: uk | en.
       # Мова повідомлень бота: uk | en.
       BOT_LANG: ${BOT_LANG:-uk}
@@ -102,7 +105,11 @@ services:
   # Cobalt — без нього Instagram і фото-каруселі TikTok не працюють.
   # Нічого налаштовувати не треба, назовні не публікується.
   cobalt-api:
-    image: ghcr.io/imputnet/cobalt:latest
+    # Pinned: :latest changed under a running bot with no record of what
+    # moved. The bot reports newer Cobalt releases to the admin — bump here.
+    # Зафіксовано: :latest мінявся під працюючим ботом без сліду. Бот сам
+    # повідомляє адміну про нові релізи Cobalt — оновлюй тут.
+    image: ${COBALT_IMAGE:-ghcr.io/imputnet/cobalt:11.7.1}
     container_name: sdp-lite-cobalt
     restart: unless-stopped
     init: true
@@ -126,7 +133,9 @@ services:
   # then set POT_PROVIDER_URL=http://bgutil-provider:4416
   # і додай POT_PROVIDER_URL=http://bgutil-provider:4416
   bgutil-provider:
-    image: brainicism/bgutil-ytdlp-pot-provider:latest
+    # Same major as the bgutil-ytdlp-pot-provider plugin in uv.lock (2.x).
+    # Та сама мажорна версія, що й плагін bgutil-ytdlp-pot-provider в uv.lock (2.x).
+    image: ${BGUTIL_IMAGE:-brainicism/bgutil-ytdlp-pot-provider:2.0.2}
     container_name: sdp-lite-bgutil
     restart: unless-stopped
     init: true

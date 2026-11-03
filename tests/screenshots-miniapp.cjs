@@ -106,7 +106,7 @@ if (comparison) {
       // Return an active fixture through the normal API; do not edit the rendered UI.
       await context.route('**/api/progress',route=>route.fulfill({json:{ok:true,admin:true,jobs:[jobs[0]]}}));
       await page.getByRole('button',{name:'Home',exact:true}).click();
-      await page.locator('.activity md-linear-progress').waitFor();
+      await page.locator('.activity progress.linear-progress').waitFor();
       await capture('02-progress',page.locator('.activity'));
       assert.deepEqual(errors,[]);
       console.log('Saved 8 dark English comparison crops from the real UI.');

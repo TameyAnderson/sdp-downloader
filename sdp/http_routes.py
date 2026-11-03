@@ -12,10 +12,42 @@ from sdp.access import norm_ident
 from sdp.models import DownloadRequest
 from sdp.web_auth import ChatTarget
 import aiosqlite
+import base64
+import gzip
+import hashlib
 import asyncio
 import json
 import re
 import time
+
+
+_INLINE_SCRIPT = re.compile(r"<script>(.*?)</script>", re.S)
+
+
+def page_security_headers(html):
+    """CSP & co. for the Mini App page.
+
+    The inline launcher is allowed by its hash, not by 'unsafe-inline'.
+    Styles stay inline-able: the bundle injects its CSS at runtime.
+    No frame-ancestors — Telegram Web shows Mini Apps in an iframe.
+    Інлайн-лаунчер дозволено за хешем, а не 'unsafe-inline'. Стилі
+    інлайнові, бо бандл вставляє CSS під час роботи. Без frame-ancestors —
+    Telegram Web показує Mini App в iframe.
+    """
+    hashes = " ".join(
+        "'sha256-%s'" % base64.b64encode(hashlib.sha256(m.encode("utf-8")).digest()).decode()
+        for m in _INLINE_SCRIPT.findall(html)
+    )
+    csp = ("default-src 'self'; script-src 'self' https://telegram.org %s; "
+           "style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; "
+           "connect-src 'self'; font-src 'self' data:; object-src 'none'; "
+           "base-uri 'none'; form-action 'none'" % hashes)
+    return {
+        "Content-Security-Policy": csp,
+        "Referrer-Policy": "no-referrer",
+        "X-Content-Type-Options": "nosniff",
+        "Cache-Control": "no-cache",
+    }
 
 
 @dataclass(frozen=True)
@@ -80,6 +112,7 @@ class Dependencies:
     get__api_hits: Callable[[], Any]
     get__cache: Callable[[], Any]
     get__db_healthy: Callable[[], Any]
+    readiness: Callable[..., Any]
     get__job_tasks: Callable[[], Any]
     get__progress: Callable[[], Any]
     get__restoring: Callable[[], Any]
@@ -97,12 +130,24 @@ class HttpRoutes:
                 return web.json_response({"status": "degraded", "db": "unreadable"}, status=503)
             return web.json_response({"status": "ok"})
 
+        async def ready(_request):
+            """Can the bot actually download right now? Not for Docker's
+            healthcheck: an outside service going down must not restart us.
+            Чи може бот зараз реально качати? Не для healthcheck Docker:
+            падіння зовнішнього сервісу не має перезапускати контейнер."""
+            checks = await self.deps.readiness()
+            ok = all(v in (True, None) for v in checks.values())
+            return web.json_response({"status": "ok" if ok else "degraded", "checks": checks},
+                                     status=200 if ok else 503)
+
         async def serve_index(_request):
             try:
                 with open(self.deps.get_INDEX_HTML_PATH(), "r", encoding="utf-8") as f:
-                    return web.Response(text=f.read(), content_type="text/html")
+                    html = f.read()
             except Exception:
                 return web.Response(status=404, text="Mini App not available")
+            return web.Response(text=html, content_type="text/html",
+                                headers=page_security_headers(html))
 
         def _is_admin_user(user):
             return bool(
@@ -718,25 +763,48 @@ class HttpRoutes:
 
         app = web.Application(middlewares=[rate_limit])
         app.router.add_get("/health", health)
+        app.router.add_get("/ready", ready)
         if self.deps.get_WEBAPP_ENABLED():
             app.router.add_get("/", serve_index)
 
-            async def serve_material(_request):
+            bundle = {}
+
+            async def serve_material(request):
+                """The ~0.5 MB bundle: gzip once, then 304 on every reopen.
+
+                It went out uncompressed and in full on every Mini App start.
+                Бандл ішов нестиснутим і повністю при кожному відкритті Mini App.
+                """
                 asset = (
                     Path(self.deps.get_INDEX_HTML_PATH()).resolve().parent
                     / "static"
                     / "material.js"
                 )
-                if not asset.is_file():
+                try:
+                    st = asset.stat()
+                except OSError:
                     return web.Response(status=404, text="Mini App bundle not built")
-                return web.FileResponse(
-                    asset,
-                    headers={
-                        "Cache-Control": "no-cache",
-                        "X-Content-Type-Options": "nosniff",
-                        "Content-Type": "application/javascript",
-                    },
-                )
+                key = (st.st_mtime_ns, st.st_size)
+                if bundle.get("key") != key:
+                    raw = await asyncio.to_thread(asset.read_bytes)
+                    bundle.update(
+                        key=key, raw=raw, gz=gzip.compress(raw, 9),
+                        etag='"%s"' % hashlib.sha256(raw).hexdigest()[:32],
+                    )
+                headers = {
+                    "Cache-Control": "no-cache",
+                    "ETag": bundle["etag"],
+                    "Vary": "Accept-Encoding",
+                    "X-Content-Type-Options": "nosniff",
+                }
+                if bundle["etag"] in request.headers.get("If-None-Match", ""):
+                    return web.Response(status=304, headers=headers)
+                body = bundle["raw"]
+                if "gzip" in request.headers.get("Accept-Encoding", ""):
+                    body = bundle["gz"]
+                    headers["Content-Encoding"] = "gzip"
+                return web.Response(body=body, headers=headers,
+                                    content_type="application/javascript")
 
             app.router.add_get("/assets/material.js", serve_material)
             app.router.add_post("/api/download", api_download)

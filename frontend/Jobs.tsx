@@ -1,5 +1,4 @@
-import { createElement, useState } from "react";
-import "@material/web/progress/linear-progress.js";
+import { useState } from "react";
 import {
   useInfiniteQuery,
   useMutation,
@@ -15,6 +14,43 @@ import {
   type Job,
 } from "./api";
 import { Empty, Icon, useText, sourceLabel } from "./ui";
+
+// What to do next, by the kind of failure. A single "update cookies" line
+// under every failure (network, size, a site change) read as if the bot
+// always wanted cookies.
+// Що робити далі — за видом збою. Один рядок «онови cookies» під кожною
+// помилкою (мережа, розмір, зміна сайту) читався так, ніби бот завжди хоче cookies.
+const failureHints: Record<string, [string, string]> = {
+  auth_required: [
+    "Пост доступний лише після входу. Якщо в акаунта бота є доступ — власник може оновити cookies.",
+    "The post needs a login. If the bot's account has access, the owner can update the cookies.",
+  ],
+  botcheck: [
+    "YouTube вимагає перевірки «не бот». Це питання сервера (PO-токен/IP), а не cookies — повтори пізніше.",
+    "YouTube asks to prove this is not a bot. That is about the server (PO token/IP), not cookies — retry later.",
+  ],
+  cookies_broken: [
+    "Файл cookies бота пошкоджений і не використовується. Власнику варто надіслати новий.",
+    "The bot's cookies file is broken and not used. The owner should send a new one.",
+  ],
+  network: ["Збій мережі — просто повтори.", "Network hiccup — just retry."],
+  rate_limited: [
+    "Сервіс тимчасово обмежив запити — повтори за кілька хвилин.",
+    "The service is limiting requests — retry in a few minutes.",
+  ],
+  extractor: [
+    "Сайт змінив розмітку — допоможе оновлення yt-dlp.",
+    "The site changed its markup — a yt-dlp update will fix it.",
+  ],
+  unavailable: [
+    "Пост видалено або він недоступний у цьому регіоні.",
+    "The post was removed or is not available in this region.",
+  ],
+  resource: [
+    "Серверу забракло місця чи ресурсів — повтори пізніше.",
+    "The server ran out of space or resources — retry later.",
+  ],
+};
 
 export function Jobs({ jobs }: { jobs: Job[] }) {
   const text = useText();
@@ -102,25 +138,48 @@ export function Jobs({ jobs }: { jobs: Job[] }) {
                     {status[j.status] || j.status}
                   </span>
                 </button>
-                {!terminal(j.status) &&
-                  createElement("md-linear-progress", {
-                    "aria-label": status[j.status] || j.status,
-                    indeterminate: j.pct == null,
-                    value:
-                      j.pct == null
-                        ? 0
-                        : Math.max(0, Math.min(100, j.pct)) / 100,
-                  })}
+                {!terminal(j.status) && (
+                  <progress
+                    className="linear-progress"
+                    aria-label={status[j.status] || j.status}
+                    max={1}
+                    {...(j.pct == null
+                      ? {}
+                      : { value: Math.max(0, Math.min(100, j.pct)) / 100 })}
+                  />
+                )}
                 {expanded === j.id && (
                   <div className="job-detail">
                     <p>
                       {text("Номер завдання", "Job ID")}: {j.id}
                     </p>
+                    {typeof j.resolution === "string" && j.resolution && (
+                      <p>
+                        {text("Якість", "Quality")}: {j.resolution}
+                        {j.silent ? text(" · без звуку", " · no sound") : ""}
+                      </p>
+                    )}
                     {j.failure && (
                       <p>
+                        {(() => {
+                          const kind = String(
+                            (j.failure as { kind?: unknown }).kind ?? "",
+                          );
+                          const hint = failureHints[kind];
+                          return hint
+                            ? text(hint[0], hint[1])
+                            : text(
+                                "Завантаження не завершилось. Можна повторити спробу.",
+                                "Download did not finish. You can retry.",
+                              );
+                        })()}
+                      </p>
+                    )}
+                    {j.status === "toobig" && (
+                      <p>
                         {text(
-                          "Завантаження не завершилось. Можна повторити спробу; якщо сервіс вимагає авторизацію — онови cookies через бота.",
-                          "Download did not finish. Retry, or update cookies through the bot if authentication is required.",
+                          "Навіть найнижча якість не влазить у ліміт Telegram. Спробуй обрізку (наприклад 0:30-1:30).",
+                          "Even the lowest quality is over Telegram's limit. Try trimming (e.g. 0:30-1:30).",
                         )}
                       </p>
                     )}

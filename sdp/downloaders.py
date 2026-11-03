@@ -15,6 +15,7 @@ from sdp.cookie_format import cookie_fingerprint
 from sdp.media_metadata import photos_from_dump
 import aiohttp
 import asyncio
+import contextvars
 import json
 import shutil
 import time
@@ -50,6 +51,10 @@ class Dependencies:
     cobalt_request: Callable[..., Any]
     common_ytdlp: Callable[..., Any]
     cookies_ready: Callable[..., Any]
+    cookies_for: Callable[..., Any]
+    cobalt_quality: Callable[..., Any]
+    ytdlp_preflight: Callable[..., Any]
+    ytdlp_pick: Callable[..., Any]
     deliver_file: Callable[..., Any]
     download_file: Callable[..., Any]
     ffmpeg_extract_mp3: Callable[..., Any]
@@ -98,9 +103,77 @@ class Dependencies:
     get_logger: Callable[[], Any]
 
 
+# What Cobalt's API accepts for videoQuality. Anything else ("768") is a
+# validation error, not a rounding hint.
+# Що приймає API Cobalt у videoQuality. Будь-що інше ("768") — помилка
+# валідації, а не підказка для округлення.
+# The last Cobalt error code inside this job, so a dead Cobalt is not retried.
+# Останній код помилки Cobalt у цій джобі — щоб не повторювати мертвий Cobalt.
+_COBALT_CODE = contextvars.ContextVar("cobalt_code", default="")
+
+COBALT_QUALITIES = (4320, 2160, 1440, 1080, 720, 480, 360, 240, 144)
+
+
+def cobalt_quality_value(height):
+    """Snap a height to the closest Cobalt value that does not exceed it."""
+    try:
+        h = int(height)
+    except (TypeError, ValueError):
+        return "720"
+    if h >= COBALT_QUALITIES[0]:
+        return "max"
+    return str(next((q for q in COBALT_QUALITIES if q <= h), COBALT_QUALITIES[-1]))
+
+
+def video_sort(height, prefer_h264=True):
+    """yt-dlp -S for a quality rung.
+
+    `res` is min(width, height) — the short side, i.e. what people mean by
+    "720p" for a vertical Reel/Short/TikTok too. A `height<=` filter cut away
+    exactly that format (720x1280 has height 1280) and fell back to 480p.
+    H.264/AAC is preferred only between formats of the same resolution: it
+    never lowers the quality, but stops AV1/VP9/Opus reaching Telegram iOS
+    when an equally sharp H.264 exists.
+    `res` — це min(width, height), коротка сторона, тобто те, що люди звуть
+    «720p» і для вертикального Reels/Shorts/TikTok. Фільтр `height<=` відрізав
+    саме цей формат (у 720x1280 height = 1280) і падав на 480p.
+    H.264/AAC має перевагу лише між форматами однакової роздільності: якість
+    від цього не падає, але AV1/VP9/Opus не йдуть у Telegram iOS, коли є
+    такий самий за чіткістю H.264.
+    """
+    spec = "res:%d" % int(height)
+    if prefer_h264:
+        spec += ",vcodec:h264,acodec:aac"
+    return spec
+
+
 class Downloaders:
     def __init__(self, deps: Dependencies):
         self.deps = deps
+        self._session = None
+        self._session_loop = None
+
+    def http(self):
+        """One shared aiohttp session per event loop.
+
+        A new session per request meant a new TCP/TLS handshake for every
+        photo of a 10-item album. The cookie jar is a dummy one: Cobalt, tikwm
+        and media CDNs must never see each other's cookies.
+        Одна спільна aiohttp-сесія на event loop. Нова сесія на кожен запит
+        означала новий TCP/TLS-хендшейк на кожне фото альбому з 10 елементів.
+        Cookie jar фіктивний: Cobalt, tikwm і CDN не мають бачити cookies одне
+        одного.
+        """
+        loop = asyncio.get_running_loop()
+        if self._session is None or self._session.closed or self._session_loop is not loop:
+            self._session = aiohttp.ClientSession(cookie_jar=aiohttp.DummyCookieJar())
+            self._session_loop = loop
+        return self._session
+
+    async def close(self):
+        session, self._session = self._session, None
+        if session is not None and not session.closed:
+            await session.close()
 
     async def ytdlp_playlist_entries(self, url):
         args = [
@@ -142,14 +215,14 @@ class Downloaders:
 
     async def resolve_redirect(self, url):
         try:
-            async with aiohttp.ClientSession() as session:
-                async with session.get(
-                    url,
-                    allow_redirects=True,
-                    timeout=aiohttp.ClientTimeout(total=15),
-                    headers={"User-Agent": self.deps.get_USER_AGENT()},
-                ) as resp:
-                    return str(resp.url)
+            session = self.http()
+            async with session.get(
+                url,
+                allow_redirects=True,
+                timeout=aiohttp.ClientTimeout(total=15),
+                headers={"User-Agent": self.deps.get_USER_AGENT()},
+            ) as resp:
+                return str(resp.url)
         except Exception:
             self.deps.get_logger().warning("Could not resolve redirect for %s", url)
             return url
@@ -172,13 +245,25 @@ class Downloaders:
         return args
 
     def _merge_fmt(self, height):
-        return "bv*[height<={h}]+ba/b[height<={h}]/b".format(h=height)
+        """Separate streams merged by ffmpeg, a single file as the fallback.
+        The height lives in -S res:H (see video_sort), not in a filter."""
+        return "bv*+ba/b"
 
     def _combined_fmt(self, height):
-        return "b[height<={h}]/b".format(h=height)
+        """A single file with both tracks first, merging as the fallback."""
+        return "b/bv*+ba"
 
     def _with_auth(self, args, url=None):
-        if self.deps.get_COOKIES_FILE() and Path(self.deps.get_COOKIES_FILE()).exists():
+        # Only a file that parses and still holds a live session for this
+        # service. An empty or broken file made yt-dlp fail on EVERY link
+        # ("does not look like a Netscape format cookies file"), and expired
+        # cookies are worse than none: the site answers a logged-out page
+        # where an anonymous request would have worked.
+        # Лише файл, що парситься і ще має живу сесію для цього сервісу.
+        # Порожній чи битий файл валив yt-dlp на КОЖНОМУ посиланні, а
+        # прострочені cookies гірші за відсутні: сайт віддає сторінку
+        # «розлогінено» там, де анонімний запит спрацював би.
+        if self.deps.get_COOKIES_FILE() and self.deps.cookies_for(url):
             args += ["--cookies", self.deps.get_COOKIES_FILE()]
         if self.deps.get_PROXY():
             args += ["--proxy", self.deps.get_PROXY()]
@@ -189,11 +274,15 @@ class Downloaders:
             ]
         return args
 
-    def _build_ytdlp_args(self, url, out_template, fmt):
+    def _build_ytdlp_args(self, url, out_template, fmt, height=None, info=None):
         args = [
             "yt-dlp",
             "-f",
             fmt,
+        ]
+        if height:
+            args += ["-S", video_sort(height, self.deps.flag("prefer_h264"))]
+        args += [
             "--merge-output-format",
             "mp4",
             "-o",
@@ -207,7 +296,13 @@ class Downloaders:
                 "*%d-%d" % (trim[0], trim[1]),
                 "--force-keyframes-at-cuts",
             ]
-        args.append(url)
+        # A preflight already extracted the page: reuse it instead of asking
+        # the site again for every rung. One argument, so the progress
+        # options can still be slotted in before the last item.
+        # Preflight уже розібрав сторінку: беремо його, а не питаємо сайт
+        # заново на кожній сходинці. Один аргумент, щоб опції прогресу можна
+        # було вставити перед останнім елементом.
+        args.append("--load-info-json=" + str(info) if info else url)
         return args
 
     def _build_ytdlp_audio_args(self, url, out_template):
@@ -306,16 +401,94 @@ class Downloaders:
             return (None, self.deps.t("err_nofile"))
         return (max(files, key=lambda p: p.stat().st_size), None)
 
-    async def ytdlp_download(self, url, height, fmt=None):
+    async def ytdlp_download(self, url, height, fmt=None, info=None):
         work_dir = Path(self.deps.get_WORK_DIR()) / ("vbot_" + uuid.uuid4().hex)
         work_dir.mkdir(parents=True, exist_ok=True)
         out_template = str(work_dir / "%(id)s.%(ext)s")
         return await self.deps._run_ytdlp(
-            self.deps._build_ytdlp_args(url, out_template, fmt or self.deps._merge_fmt(height)),
+            self.deps._build_ytdlp_args(
+                url, out_template, fmt or self.deps._merge_fmt(height), height, info
+            ),
             work_dir,
             "%dp" % height,
             url,
         )
+
+    async def ytdlp_preflight(self, url):
+        """Extract the page once (-J) and keep the JSON for every later step.
+
+        Returns the path of the info JSON, or None when it is not worth it
+        (a playlist/carousel, a failure — the plain download path then runs
+        and reports the error as before).
+        Розбирає сторінку один раз (-J) і зберігає JSON для всіх наступних
+        кроків. None — коли не варто (плейлист/карусель, збій): тоді йде
+        звичайне завантаження і повідомляє помилку як раніше.
+        """
+        if not self.deps.flag("ytdlp_preflight"):
+            return None
+        work_dir = Path(self.deps.get_WORK_DIR()) / ("vbot_info_" + uuid.uuid4().hex)
+        work_dir.mkdir(parents=True, exist_ok=True)
+        args = ["yt-dlp", "-J", "--skip-download"] + self.deps.common_ytdlp()
+        self.deps._with_auth(args, url)
+        args.append(url)
+        try:
+            out, _ = await self.deps.capture_process(args, timeout=120)
+            data = json.loads((out or b"").decode("utf-8", "ignore") or "{}")
+        except Exception:
+            self.deps.get_logger().info("preflight failed, plain download: %s", url)
+            shutil.rmtree(work_dir, ignore_errors=True)
+            return None
+        if not isinstance(data, dict) or data.get("_type", "video") != "video" \
+                or not data.get("formats"):
+            shutil.rmtree(work_dir, ignore_errors=True)
+            return None
+        path = work_dir / "info.json"
+        path.write_text(json.dumps(data), encoding="utf-8")
+        return path
+
+    async def ytdlp_pick(self, info, height, fmt):
+        """Let yt-dlp itself choose the format for a rung, offline.
+
+        Returns {"format_id", "size", "width", "height", "vcodec", "acodec"}
+        or None. Uses the same selector and sort as the download, so what is
+        measured here is exactly what would be fetched — no reimplementation
+        of yt-dlp's format logic.
+        Нехай сам yt-dlp вибере формат для сходинки, без мережі. Той самий
+        селектор і сортування, що й у завантаженні, тож поміряне тут — рівно
+        те, що качалося б.
+        """
+        args = [
+            "yt-dlp", "--load-info-json=" + str(info), "--simulate", "--no-warnings",
+            "-f", fmt, "-S", video_sort(height, self.deps.flag("prefer_h264")),
+            "--print",
+            "%(format_id)s|%(filesize,filesize_approx)s|%(width)s|%(height)s"
+            "|%(vcodec)s|%(acodec)s",
+        ]
+        try:
+            out, _ = await self.deps.capture_process(args, timeout=60)
+        except Exception:
+            return None
+        lines = [ln for ln in (out or b"").decode("utf-8", "ignore").splitlines() if "|" in ln]
+        if not lines:
+            return None
+        parts = lines[-1].strip().split("|")
+        if len(parts) != 6 or not parts[0] or parts[0] == "NA":
+            return None
+
+        def _int(x):
+            try:
+                return int(float(x))
+            except (TypeError, ValueError):
+                return None
+
+        return {
+            "format_id": parts[0],
+            "size": _int(parts[1]),
+            "width": _int(parts[2]),
+            "height": _int(parts[3]),
+            "vcodec": parts[4],
+            "acodec": parts[5],
+        }
 
     def keep_for_soundtrack(self, path):
         """Move the sent file aside instead of deleting it right away.
@@ -563,6 +736,13 @@ class Downloaders:
             kwargs["duration"] = duration
         if thumb:
             kwargs["thumbnail"] = FSInputFile(thumb)
+        job = self.deps.get__JOB().get()
+        if job is not None and width and height:
+            # What actually arrived, shown in the history: "1080p" means the
+            # short side, like everywhere else in the bot.
+            # Що фактично прийшло — показується в історії: «1080p» означає
+            # коротку сторону, як і скрізь у боті.
+            job["resolution"] = "%dx%d" % (width, height)
 
         async def upload():
             sent = await message.reply_video(FSInputFile(path), **kwargs)
@@ -584,50 +764,80 @@ class Downloaders:
     async def cobalt_request(self, url, api_url=None):
         payload = {
             "url": url,
-            "videoQuality": str(self.deps.tunable("max_height")),
+            # The quality this job actually wants (manual choice / long-video
+            # cap), not the global short-video cap: a manual 1080/2160 for
+            # Instagram/Facebook used to arrive at Cobalt as "720".
+            # Якість, яку хоче саме ця джоба (ручний вибір / кап довгого
+            # відео), а не глобальний кап коротких: ручні 1080/2160 для
+            # Instagram/Facebook доходили до Cobalt як "720".
+            "videoQuality": cobalt_quality_value(self.deps.cobalt_quality()),
             "filenameStyle": "basic",
             "localProcessing": "disabled",
         }
         headers = {"Accept": "application/json", "Content-Type": "application/json"}
         try:
-            async with aiohttp.ClientSession() as session:
-                async with session.post(
-                    (api_url or self.deps.get_COBALT_API_URL()).rstrip("/") + "/",
-                    json=payload,
-                    headers=headers,
-                    timeout=aiohttp.ClientTimeout(total=60),
-                ) as resp:
-                    return await resp.json()
+            session = self.http()
+            async with session.post(
+                (api_url or self.deps.get_COBALT_API_URL()).rstrip("/") + "/",
+                json=payload,
+                headers=headers,
+                timeout=aiohttp.ClientTimeout(total=60),
+            ) as resp:
+                return await resp.json(content_type=None)
+        except (aiohttp.ClientConnectorError, ConnectionRefusedError) as exc:
+            # The service is not there at all — retrying in 3 s will not
+            # bring it up. Distinct from "the post did not come out".
+            # Сервісу просто немає — повтор через 3 с його не підніме.
+            # Відрізняється від «пост не вийшов».
+            self.deps.get_logger().warning("Cobalt unreachable: %s", exc)
+            return {"status": "error", "error": {"code": "sdp.unreachable"}}
         except Exception:
             self.deps.get_logger().exception("Cobalt request failed")
             return None
 
-    async def download_file(self, url, path):
+    async def download_file(self, url, path, attempts=3):
+        """GET a media URL into `path` with a size cap. Retries network blips.
+
+        One dropped connection used to silently cost an album item.
+        Один обрив з'єднання раніше тихо коштував елемента альбому.
+        """
         if not await self.deps.url_is_safe(url, internal_ok=True):
             return False
+        for attempt in range(max(1, attempts)):
+            result = await self._download_once(url, path)
+            if result is not None:
+                return result
+            if attempt + 1 < attempts:
+                await asyncio.sleep(0.5 * (2 ** attempt))
+        return False
+
+    async def _download_once(self, url, path):
+        """True/False = final answer, None = transient failure, worth retrying."""
         try:
-            async with aiohttp.ClientSession() as session:
-                async with session.get(url, timeout=aiohttp.ClientTimeout(total=180)) as resp:
-                    if resp.status != 200:
-                        return False
-                    expected = int(resp.headers.get("Content-Length") or 0)
-                    if expected and expected > self.deps.get_MAX_FILE_SIZE():
-                        self.deps.get_logger().warning(
-                            "Refusing %d MB from %s: over the limit", expected // 1024 // 1024, url
-                        )
-                        return False
-                    written = 0
-                    with open(path, "wb") as f:
-                        async for chunk in resp.content.iter_chunked(65536):
-                            written += len(chunk)
-                            if written > self.deps.get_MAX_FILE_SIZE():
-                                self.deps.get_logger().warning(
-                                    "Cut off %s: passed the %d MB limit mid-stream",
-                                    url,
-                                    self.deps.get_MAX_FILE_SIZE() // 1024 // 1024,
-                                )
-                                return False
-                            f.write(chunk)
+            session = self.http()
+            async with session.get(url, timeout=aiohttp.ClientTimeout(total=180)) as resp:
+                if resp.status in (429, 500, 502, 503, 504):
+                    return None
+                if resp.status != 200:
+                    return False
+                expected = int(resp.headers.get("Content-Length") or 0)
+                if expected and expected > self.deps.get_MAX_FILE_SIZE():
+                    self.deps.get_logger().warning(
+                        "Refusing %d MB from %s: over the limit", expected // 1024 // 1024, url
+                    )
+                    return False
+                written = 0
+                with open(path, "wb") as f:
+                    async for chunk in resp.content.iter_chunked(65536):
+                        written += len(chunk)
+                        if written > self.deps.get_MAX_FILE_SIZE():
+                            self.deps.get_logger().warning(
+                                "Cut off %s: passed the %d MB limit mid-stream",
+                                url,
+                                self.deps.get_MAX_FILE_SIZE() // 1024 // 1024,
+                            )
+                            return False
+                        f.write(chunk)
             size = path.stat().st_size if path.exists() else 0
             if size <= 0:
                 return False
@@ -635,8 +845,11 @@ class Downloaders:
                 self.deps.get_logger().warning(
                     "Truncated download (%d/%d bytes): %s", size, expected, url
                 )
-                return False
+                return None
             return True
+        except (aiohttp.ClientError, asyncio.TimeoutError, ConnectionError):
+            self.deps.get_logger().warning("File download blip, will retry: %s", url)
+            return None
         except Exception:
             self.deps.get_logger().exception("File download failed: %s", url)
             return False
@@ -675,12 +888,26 @@ class Downloaders:
             media = []
             _vmeta = {}
             skipped_big = 0
+            # Fetch the items of an album side by side (3 at a time) instead of
+            # one after another; order and every check below stay the same.
+            # Качаємо елементи альбому паралельно (по 3), а не по черзі;
+            # порядок і всі перевірки нижче не змінюються.
+            gate = asyncio.Semaphore(3)
+
+            async def _fetch(idx, link):
+                async with gate:
+                    return await self.deps.download_file(link, tmp / ("item_%d" % idx))
+
+            fetched = await asyncio.gather(
+                *(_fetch(idx, link) for idx, (_, link) in enumerate(items) if link)
+            )
+            fetched = dict(zip((idx for idx, (_, link) in enumerate(items) if link), fetched))
             for idx, (mtype, link) in enumerate(items):
                 if not link:
                     continue
                 path = tmp / ("item_%d" % idx)
                 if mtype == "photo":
-                    if not await self.deps.download_file(link, path):
+                    if not fetched.get(idx):
                         continue
                     if path.stat().st_size > self.deps.get_MAX_FILE_SIZE():
                         skipped_big += 1
@@ -689,7 +916,10 @@ class Downloaders:
                     continue
                 ok = False
                 for attempt in range(3):
-                    if not await self.deps.download_file(link, path):
+                    if attempt == 0:
+                        if not fetched.get(idx):
+                            continue
+                    elif not await self.deps.download_file(link, path):
                         continue
                     if path.stat().st_size > self.deps.get_MAX_FILE_SIZE():
                         skipped_big += 1
@@ -842,16 +1072,16 @@ class Downloaders:
         if not api:
             return None
         try:
-            async with aiohttp.ClientSession() as session:
-                async with session.get(
-                    api,
-                    headers={"User-Agent": self.deps.get_USER_AGENT()},
-                    timeout=aiohttp.ClientTimeout(total=20),
-                ) as resp:
-                    if resp.status != 200:
-                        self.deps.get_logger().info("oEmbed HTTP %s for %s", resp.status, url)
-                        return None
-                    data = await resp.json(content_type=None)
+            session = self.http()
+            async with session.get(
+                api,
+                headers={"User-Agent": self.deps.get_USER_AGENT()},
+                timeout=aiohttp.ClientTimeout(total=20),
+            ) as resp:
+                if resp.status != 200:
+                    self.deps.get_logger().info("oEmbed HTTP %s for %s", resp.status, url)
+                    return None
+                data = await resp.json(content_type=None)
         except Exception:
             self.deps.get_logger().warning("oEmbed lookup failed for %s", url)
             return None
@@ -868,8 +1098,17 @@ class Downloaders:
         (Instagram frequently serves a good file a few seconds later)."""
         attempts = max(1, self.deps.tunable("cobalt_retries") if retries is None else retries)
         for attempt in range(attempts):
+            _COBALT_CODE.set("")
             if await self.deps._cobalt_once(bot, message, url, api_url, strict):
                 return True
+            if _COBALT_CODE.get() == "sdp.unreachable" or \
+                    self.deps.get__FAIL_REASON().get() in {
+                        "err_private", "err_age", "err_geo", "err_gone", "err_rate"}:
+                # A missing service or a verdict about the post itself:
+                # waiting and asking again gives the same answer.
+                # Сервісу немає, або це вердикт про сам пост: чекати й
+                # питати знову — та сама відповідь.
+                break
             if attempt + 1 < attempts:
                 self.deps.get_logger().info(
                     "Cobalt attempt %d/%d failed, retrying in %.1fs: %s",
@@ -887,7 +1126,16 @@ class Downloaders:
             code = ""
             if data and isinstance(data.get("error"), dict):
                 code = data["error"].get("code", "")
+            _COBALT_CODE.set(code)
             self.deps.get_logger().warning("Cobalt error for %s: %s", url, code or "no response")
+            if code and code != "sdp.unreachable":
+                # error.api.content.post.private & co. carry the real reason;
+                # without this the user saw a generic failure and five private
+                # posts in a row paused Cobalt for public ones too.
+                # error.api.content.post.private тощо несуть справжню причину;
+                # без цього користувач бачив загальну помилку, а п'ять
+                # приватних постів поспіль вимикали Cobalt і для публічних.
+                self.deps.note_failure(code)
             return False
         status = data.get("status")
         self.deps.get_logger().info("Cobalt status=%s for %s", status, url)
@@ -914,24 +1162,24 @@ class Downloaders:
 
     async def tikwm_request(self, url):
         try:
-            async with aiohttp.ClientSession() as session:
-                async with session.get(
-                    self.deps.get_TIKWM_API(),
-                    params={"url": url, "hd": "1"},
-                    headers={"User-Agent": self.deps.get_USER_AGENT()},
-                    timeout=aiohttp.ClientTimeout(total=30),
-                ) as resp:
-                    if resp.status != 200:
-                        return None
-                    data = await resp.json(content_type=None)
-                    if not isinstance(data, dict) or data.get("code") != 0:
-                        self.deps.get_logger().warning(
-                            "tikwm code=%s msg=%s",
-                            (data or {}).get("code"),
-                            (data or {}).get("msg"),
-                        )
-                        return None
-                    return data
+            session = self.http()
+            async with session.get(
+                self.deps.get_TIKWM_API(),
+                params={"url": url, "hd": "1"},
+                headers={"User-Agent": self.deps.get_USER_AGENT()},
+                timeout=aiohttp.ClientTimeout(total=30),
+            ) as resp:
+                if resp.status != 200:
+                    return None
+                data = await resp.json(content_type=None)
+                if not isinstance(data, dict) or data.get("code") != 0:
+                    self.deps.get_logger().warning(
+                        "tikwm code=%s msg=%s",
+                        (data or {}).get("code"),
+                        (data or {}).get("msg"),
+                    )
+                    return None
+                return data
         except Exception:
             self.deps.get_logger().exception("tikwm request failed")
             return None
@@ -950,8 +1198,18 @@ class Downloaders:
     async def try_ytdlp_send(self, bot, message, dl_url, ladder, prefer_merge, allow_silent=True):
         """
         Download a video, VERIFY it plays (video+audio, not corrupt), and send it.
-        Re-downloads (different format / lower quality) if the file is broken or
-        silent — better slow than a broken file. Never sends a corrupt file.
+        Re-downloads (lower quality) if the file is broken or too big — better
+        slow than a broken file. Never sends a corrupt file.
+
+        With a preflight (one `yt-dlp -J`), yt-dlp picks the format of every
+        rung offline first, so a rung that is known to be over the size limit
+        is skipped instead of downloaded and thrown away, the same format is
+        never fetched twice, and a source with no audio at all is recognised
+        before any download.
+        З preflight (один `yt-dlp -J`) yt-dlp спершу офлайн вибирає формат
+        кожної сходинки: відома завелика сходинка пропускається, а не
+        качається на смітник, той самий формат не качається двічі, а джерело
+        взагалі без звуку видно ще до завантаження.
 
         Returns (status, sent_message): status in
         {'sent', 'sent_silent', 'toobig', 'fail'}.
@@ -959,18 +1217,54 @@ class Downloaders:
         video = None
         best_effort = None
         saw_toobig = False
+        info = None
         try:
             fmt_order = (
                 (self.deps._merge_fmt, self.deps._combined_fmt)
                 if prefer_merge
                 else (self.deps._combined_fmt, self.deps._merge_fmt)
             )
+            info = await self.deps.ytdlp_preflight(dl_url)
+            trimmed = bool(self.deps.get__TRIM().get())
+            limit = self.deps.get_MAX_FILE_SIZE()
+            tried = set()
             for height in ladder:
-                for fmt in (fn(height) for fn in fmt_order):
-                    f, error = await self.deps.ytdlp_download(dl_url, height, fmt)
+                plan = None
+                if info is not None:
+                    pick = await self.deps.ytdlp_pick(info, height, fmt_order[0](height))
+                    if pick is not None:
+                        if pick["format_id"] in tried:
+                            continue            # a lower rung chose the same file
+                        tried.add(pick["format_id"])
+                        if pick["size"] and not trimmed and pick["size"] > limit:
+                            self.deps.get_logger().info(
+                                "%dp is ~%d MB, over the limit — next rung without downloading",
+                                height, pick["size"] // 1024 // 1024,
+                            )
+                            saw_toobig = True
+                            continue
+                        if pick["acodec"] == "none" and not allow_silent:
+                            # Every format of this source is video-only
+                            # (Instagram via yt-dlp): another engine may add
+                            # the audio — do not even download it.
+                            # Усі формати джерела без звуку (Instagram через
+                            # yt-dlp): інший рушій може дати звук — навіть
+                            # не качаємо.
+                            self.deps.get_logger().info(
+                                "Source has no audio track, leaving it to another engine: %s",
+                                dl_url,
+                            )
+                            self.deps.get__SOFT_REJECT().set(True)
+                            return ("fail", None)
+                        plan = [pick["format_id"]]
+                if plan is None:
+                    plan = [fn(height) for fn in fmt_order]
+                silent_source = False
+                for fmt in plan:
+                    f, error = await self.deps.ytdlp_download(dl_url, height, fmt, info)
                     if error and self.deps.get__FAIL_REASON().get() == "err_network":
                         await asyncio.sleep(min(3, self.deps.tunable("job_retry_delay")))
-                        f, error = await self.deps.ytdlp_download(dl_url, height, fmt)
+                        f, error = await self.deps.ytdlp_download(dl_url, height, fmt, info)
                         if error:
                             return ("fail", None)
                     if error:
@@ -980,6 +1274,7 @@ class Downloaders:
                             "err_geo",
                             "err_gone",
                             "err_rate",
+                            "err_botcheck",
                         }:
                             return ("fail", None)
                         if self.deps.get__FAIL_REASON().get() == "no_space":
@@ -989,7 +1284,7 @@ class Downloaders:
                             )
                             return ("fail", None)
                         break
-                    if f.stat().st_size > self.deps.get_MAX_FILE_SIZE():
+                    if f.stat().st_size > limit:
                         self.deps.cleanup(f)
                         saw_toobig = True
                         break
@@ -1000,6 +1295,7 @@ class Downloaders:
                         self.deps.get_logger().info("Sent %s (%dp)", dl_url, height)
                         return ("sent", sent)
                     if code == "no_audio":
+                        silent_source = True
                         if best_effort is None:
                             best_effort = f
                         else:
@@ -1009,6 +1305,14 @@ class Downloaders:
                         "Corrupt/incomplete download, retrying: %s", dl_url
                     )
                     self.deps.cleanup(f)
+                if silent_source:
+                    # Both selectors gave a file without audio: the source has
+                    # none, and a lower rung will not grow one. This used to
+                    # cost up to 6 downloads of the same Instagram reel.
+                    # Обидва селектори дали файл без звуку: у джерела його
+                    # немає, і нижча сходинка його не відростить. Раніше це
+                    # коштувало до 6 завантажень того самого рілса.
+                    break
             if best_effort is not None and (not allow_silent):
                 self.deps.get_logger().info(
                     "Silent result held back, another engine may do better: %s", dl_url
@@ -1023,7 +1327,7 @@ class Downloaders:
                 return ("sent_silent", sent)
             if saw_toobig:
                 await message.reply(
-                    self.deps.t("too_big_video", mb=self.deps.get_MAX_FILE_SIZE() // 1024 // 1024)
+                    self.deps.t("too_big_video", mb=limit // 1024 // 1024)
                 )
                 return ("toobig", None)
             return ("fail", None)
@@ -1031,6 +1335,8 @@ class Downloaders:
             self.deps.keep_for_soundtrack(video)
             self.deps.cleanup(video)
             self.deps.cleanup(best_effort)
+            if info is not None:
+                shutil.rmtree(info.parent, ignore_errors=True)
 
     async def try_ytdlp_audio(self, bot, message, url):
         """Extract MP3 and send it named after the source. Returns (status, sent_msg)."""

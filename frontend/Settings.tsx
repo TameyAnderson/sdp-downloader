@@ -212,6 +212,7 @@ function SettingsForm({
         {toggle("thumbnails", "fl_thumbnails")}
         {toggle("verify_media", "fl_verify")}
         {toggle("verify_deep", "fl_deep")}
+        {toggle("prefer_h264", "fl_h264")}
         {toggle("audio_too", "audio_too_label")}
         {select("titles_mode", "titles_label", [
           ["off", tr("tit_off")],
@@ -261,6 +262,44 @@ function SettingsForm({
             : tr("ck_days").replace("{d}", String(data.cookies_info.days))}
         </p>
         <p className="hint">{tr("ck_unverified")}</p>
+        {(() => {
+          // One line per service: a short-lived YouTube key must not read as
+          // "Instagram cookies are expiring", and the other way round.
+          const services = (data.cookies_info as { services?: unknown })
+            .services;
+          if (!services || typeof services !== "object") return null;
+          const warn = Number(data.tunables.cookies_warn_days ?? 3);
+          const entries = Object.entries(
+            services as Record<string, { days?: number | null; keys?: string[] }>,
+          );
+          if (!entries.length) return null;
+          return (
+            <ul className="cookie-services">
+              {entries.map(([name, s]) => {
+                const days = s?.days;
+                const state =
+                  days == null
+                    ? tr("ck_on")
+                    : days <= 0
+                      ? tr("ck_dead")
+                      : warn && days <= warn
+                        ? tr("ck_soon")
+                        : tr("ck_on");
+                return (
+                  <li key={name}>
+                    <strong>{name}</strong> · {state}
+                    {days == null
+                      ? ` · ${tr("ck_none")}`
+                      : ` · ~${days} ${text("дн.", "d")}`}
+                    {s?.keys?.length
+                      ? ` · ${tr("ck_keys")}: ${s.keys.join(", ")}`
+                      : ""}
+                  </li>
+                );
+              })}
+            </ul>
+          );
+        })()}
         {data.cookies_info.updated && (
           <p>
             {tr("ck_upd")}{" "}

@@ -94,7 +94,7 @@ from sdp.failures import (
 )
 
 from sdp.cookie_format import (
-    _COOKIE_AUTH, _COOKIE_KEYS, _VOLATILE_COOKIES, _VOLATILE_DOMAINS, strip_volatile_cookies, parse_cookies_txt, _COBALT_SERVICES, cobalt_cookies_from, cookie_fingerprint, cookie_lifetime, classify_instagram_session,
+    _COOKIE_AUTH, _COOKIE_KEYS, _VOLATILE_COOKIES, _VOLATILE_DOMAINS, strip_volatile_cookies, parse_cookies_txt, normalize_cookies_txt, _COBALT_SERVICES, cobalt_cookies_from, cookie_fingerprint, cookie_lifetime, classify_instagram_session,
 )
 
 from sdp.media_metadata import (
@@ -213,6 +213,12 @@ VERIFY_DEEP_MAX_SIZE = int(os.getenv("VERIFY_DEEP_MAX_MB", "300")) * 1024 * 1024
 # is not going to succeed on the sixteenth.
 # Ліміти часу на всю джобу, секунди. Коротке відео, яке качається п'ятнадцять
 # хвилин, на шістнадцятій не дозавантажиться.
+# Retention in days (0 = keep forever). Finished jobs only; the statistics are
+# counted from events, so their retention is off unless asked for.
+# Скільки днів зберігати (0 = завжди). Лише завершені джоби; статистика
+# рахується з events, тож для них очищення вимкнене, поки його не попросять.
+JOB_RETENTION_DAYS = int(os.getenv("JOB_RETENTION_DAYS", "90"))
+EVENT_RETENTION_DAYS = int(os.getenv("EVENT_RETENTION_DAYS", "0"))
 JOB_DEADLINE_SHORT = int(os.getenv("JOB_DEADLINE_SEC", "900"))
 JOB_DEADLINE_LONG = int(os.getenv("JOB_DEADLINE_LONG_SEC", "3600"))
 # Circuit breaker: this many failures in a row on one (platform, engine) pair
@@ -233,7 +239,17 @@ COBALT_COOKIES_PATH = os.getenv("COBALT_COOKIES_PATH", "").strip()
 # Docker типово чекає 10 с, перш ніж убити контейнер, — тож сенс у тому,
 # щоб укластися в цей час.
 SHUTDOWN_GRACE = float(os.getenv("SHUTDOWN_GRACE_SEC", "8"))
-MAX_CONCURRENT_DOWNLOADS = int(os.getenv("MAX_CONCURRENT_DOWNLOADS", "8"))
+# 4, not 8: each one may run ffmpeg next to yt-dlp, and eight at once is an
+# OOM on a 1–2 GB VPS. Raise it on bigger machines.
+# 4, а не 8: кожне може запускати ffmpeg поруч з yt-dlp, і вісім одночасно —
+# це OOM на VPS з 1–2 ГБ. На більших машинах підніми.
+MAX_CONCURRENT_DOWNLOADS = int(os.getenv("MAX_CONCURRENT_DOWNLOADS", "4"))
+# Messages sent while the bot was restarting: 1 = drop them (old behaviour),
+# 0 = process them after the start.
+# Повідомлення, надіслані під час рестарту: 1 = відкинути (як раніше),
+# 0 = обробити після старту.
+DROP_PENDING_UPDATES = os.getenv("DROP_PENDING_UPDATES", "1").strip().lower() in (
+    "1", "true", "yes", "on")
 # Telegram allows ~20 messages/minute per chat. On 429 we wait and retry
 # instead of losing the upload; sends to one chat are spaced out.
 FLOOD_MAX_RETRIES = int(os.getenv("FLOOD_MAX_RETRIES", "5"))
@@ -280,12 +296,26 @@ CONCURRENT_FRAGMENTS = int(os.getenv("CONCURRENT_FRAGMENTS", "5"))
 YTDLP_SLEEP = os.getenv("YTDLP_SLEEP", "0").strip().lower() in ("1", "true", "yes", "on")
 # Generate a custom thumbnail per video (nicer preview, small time cost).
 THUMBNAILS = os.getenv("THUMBNAILS", "1").strip().lower() in ("1", "true", "yes", "on")
+# Prefer H.264/AAC between formats of the SAME resolution (never lowers it):
+# AV1/VP9/Opus in MP4 often does not play in Telegram on iPhone.
+# Перевага H.264/AAC між форматами ОДНАКОВОЇ роздільності (не знижує її):
+# AV1/VP9/Opus у MP4 часто не грає в Telegram на iPhone.
+PREFER_H264 = os.getenv("PREFER_H264", "1").strip().lower() in ("1", "true", "yes", "on")
+# One `yt-dlp -J` before downloading: pick formats offline, skip rungs that
+# are over the size limit, never fetch the same format twice.
+# Один `yt-dlp -J` перед завантаженням: вибір форматів офлайн, пропуск
+# сходинок понад ліміт розміру, жодного повторного завантаження того самого.
+YTDLP_PREFLIGHT = os.getenv("YTDLP_PREFLIGHT", "1").strip().lower() in ("1", "true", "yes", "on")
 # Mini App (Telegram Web App), served over HTTPS via a Cloudflare tunnel.
 WEBAPP_ENABLED = (os.getenv("WEBAPP_ENABLED", "0").strip().lower()
                   in ("1", "true", "yes", "on")) and not LITE
 INDEX_HTML_PATH = os.getenv("INDEX_HTML_PATH", "/app/index.html")
 # Reject Mini App requests whose signature is older than this (seconds). 0 = off.
-WEBAPP_AUTH_TTL = int(os.getenv("WEBAPP_AUTH_TTL", "86400"))
+# initData is re-signed by Telegram every time the Mini App opens, so a short
+# window costs nothing but limits a leaked one. Was 24 h.
+# Telegram перепідписує initData при кожному відкритті Mini App, тож коротке
+# вікно нічого не коштує, але обмежує витеклий. Було 24 год.
+WEBAPP_AUTH_TTL = int(os.getenv("WEBAPP_AUTH_TTL", "7200"))
 # SQLite for events log / history / stats (kept on the botdata volume).
 STATS_DB = os.getenv("STATS_DB", "/data/stats.db")
 
@@ -339,7 +369,11 @@ SERVICES = {
     "instagram": {"label": "Instagram", "default": True, "tier": "basic", "strip": True,
                   "engines": ("cobalt", "ytdlp"),
                   "pats": [r"(?:www\.|m\.)?(?:instagram\.com|instagr\.am)/[^\s]*"]},
-    "facebook": {"label": "Facebook", "default": True, "tier": "basic",
+    # merge: Facebook's progressive "hd" file has no known height, so the
+    # single-file-first selector took it at any cap; DASH + audio respects it.
+    # merge: прогресивний "hd" у Facebook без відомої висоти, тож селектор
+    # «спершу один файл» брав його за будь-якого капу; DASH + аудіо капу слухається.
+    "facebook": {"label": "Facebook", "default": True, "tier": "basic", "merge": True,
                  "engines": ("cobalt", "ytdlp"),
                  "pats": [r"(?:www\.|m\.|web\.)?facebook\.com/[^\s]*", r"fb\.watch/[^\s]*"]},
     "twitter": {"hidden": True, "label": "Twitter / X", "default": False, "tier": "basic",
@@ -419,9 +453,29 @@ _STEPS = (4320, 2160, 1440, 1080, 720, 480, 360)
 
 
 def quality_ladder():
-    """Short-form ladder, rebuilt on every job so the cap can change live."""
+    """Short-form ladder, rebuilt on every job so the cap can change live.
+
+    Every standard rung below the cap, not just {cap, 480, 360}: when 1080
+    did not fit, the bot used to jump straight to 480 past a perfectly good 720.
+    Кожна стандартна сходинка під капом, а не лише {cap, 480, 360}: коли 1080
+    не вміщався, бот стрибав одразу на 480, минаючи цілком придатний 720.
+    """
     cap = tunable("max_height")
-    return [h for h in sorted({cap, 480, 360}, reverse=True) if h <= cap] or [cap]
+    return sorted({cap} | {h for h in _STEPS if h < cap}, reverse=True)
+
+
+def manual_ladder(want_h):
+    """Ladder for a quality picked by hand, capped by the admin's ceiling.
+
+    The ceiling is the larger of the two caps the admin controls, so a manual
+    1080 still works with the default MAX_HEIGHT=720, but nobody pulls 4K on a
+    bot whose owner limited long videos to 1080.
+    Стеля — більший з двох капів адміна: ручний 1080 працює і з типовим
+    MAX_HEIGHT=720, але ніхто не тягне 4K, якщо власник обмежив довгі до 1080.
+    """
+    ceiling = max(tunable("max_height"), tunable("long_max_height"))
+    top = min(int(want_h), ceiling)
+    return sorted({top} | {h for h in _STEPS if h < top}, reverse=True)
 
 
 def long_ladder():
@@ -714,6 +768,11 @@ T = {
         "lite_private": ("Я працюю в групах. Додай мене в чат — і я качатиму звідти\nкороткі відео з посилань."),
         "err_timeout": "час очікування вичерпано.",
         "err_rate": "⏳ Сервіс тимчасово обмежив запити. Спробуй пізніше.",
+        "err_botcheck": ("🤖 YouTube вимагає підтвердити, що це не бот. Це перевірка "
+                         "сервера (PO-токен/IP), а не закритий пост — спробуй пізніше."),
+        "err_cookies_broken": ("🍪 Файл cookies бота пошкоджений, тож його тимчасово "
+                               "не використано. Власнику варто надіслати новий."),
+        "silent_note": "🔇 Звукової доріжки в джерелі немає — відео надіслано без звуку.",
         "err_network": "⚠️ Тимчасова мережева помилка. Спробуй пізніше.",
         "err_internal": "внутрішня помилка: {err}",
         "err_download": "не вдалося завантажити за цим посиланням.",
@@ -741,6 +800,7 @@ T = {
         "ck_absent": "Cookies не підключені. Надішли файл cookies.txt сюди — я збережу.",
         "ck_no_auth": "⚠️ У файлі немає ключів сесії (sessionid/c_user). Експортуй cookies із залогіненого браузера.",
         "ck_bad": "⚠️ Не вдалося прочитати файл. Потрібен формат Netscape (cookies.txt).",
+        "ck_bad_at": " Перший битий рядок: {n}.",
         "ck_fetch_fail": ("⚠️ Не вдалося забрати файл із Telegram: {err}\n"
                           "Обхід: відкрий cookies.txt у блокноті, скопіюй увесь текст "
                           "і надішли його сюди звичайним повідомленням."),
@@ -800,6 +860,11 @@ T = {
         "lite_private": ("I work in groups. Add me to a chat and I will grab\nshort videos from the links posted there."),
         "err_timeout": "timed out.",
         "err_rate": "⏳ The service is limiting requests. Try again later.",
+        "err_botcheck": ("🤖 YouTube wants proof this is not a bot. It is a check on the "
+                         "server (PO token/IP), not a private post — try again later."),
+        "err_cookies_broken": ("🍪 The bot's cookies file is broken, so it was left out. "
+                               "The owner should send a new one."),
+        "silent_note": "🔇 The source has no audio track — the video was sent without sound.",
         "err_network": "⚠️ Temporary network error. Try again later.",
         "err_internal": "internal error: {err}",
         "err_download": "could not download from this link.",
@@ -827,6 +892,7 @@ T = {
         "ck_absent": "No cookies yet. Send a cookies.txt file here and I will store it.",
         "ck_no_auth": "⚠️ No session keys in the file (sessionid/c_user). Export cookies from a logged-in browser.",
         "ck_bad": "⚠️ Could not read the file. Netscape format (cookies.txt) is required.",
+        "ck_bad_at": " First broken line: {n}.",
         "ck_fetch_fail": ("⚠️ Could not fetch the file from Telegram: {err}\n"
                           "Workaround: open cookies.txt, copy the whole text "
                           "and send it here as a normal message."),
@@ -878,6 +944,7 @@ _JOB = contextvars.ContextVar("dl_job", default=None)
 _SOFT_REJECT = contextvars.ContextVar("soft_reject", default=False)
 _TRIM = contextvars.ContextVar("dl_trim", default=None)
 _QUALITY = contextvars.ContextVar("dl_quality", default=None)   # max height
+_TARGET_H = contextvars.ContextVar("dl_target_h", default=None) # top rung of this job
 _TITLE = contextvars.ContextVar("dl_title", default=None)       # caption for the file
 _ABR = contextvars.ContextVar("dl_abr", default=None)           # mp3 kbps
 _TRIM_RE = re.compile(r"(\d{1,2}:\d{2}(?::\d{2})?|\d{1,4})\s*-\s*(\d{1,2}:\d{2}(?::\d{2})?|\d{1,4})")
@@ -1062,10 +1129,92 @@ def audio_too_enabled():
     return str(v).lower() in ("1", "true", "yes", "on")
 
 
-def cookies_ready():
-    """True when a usable cookies file is mounted."""
-    return bool(COOKIES_FILE and Path(COOKIES_FILE).exists()
-                and Path(COOKIES_FILE).stat().st_size > 0)
+_cookie_view = {"key": None, "ok": False, "info": {}}
+
+
+def cookie_state():
+    """(ok, info) of the cookies file, re-parsed only when the file changes."""
+    if not COOKIES_FILE:
+        return False, {"reason": "none"}
+    path = Path(COOKIES_FILE)
+    try:
+        st = path.stat()
+    except OSError:
+        return False, {"reason": "none"}
+    key = (st.st_mtime_ns, st.st_size)
+    if _cookie_view["key"] != key:
+        try:
+            text = path.read_text(encoding="utf-8-sig")
+            ok, info = parse_cookies_txt(text) if text.strip() else (False, {"reason": "empty"})
+        except (OSError, UnicodeDecodeError):
+            ok, info = False, {"reason": "unreadable"}
+        if not ok and info.get("reason") in ("empty", "malformed", "unreadable"):
+            logger.warning("Cookies file %s is %s — not passing it to yt-dlp",
+                           COOKIES_FILE, info["reason"])
+        _cookie_view.update(key=key, ok=ok, info=info)
+    return _cookie_view["ok"], _cookie_view["info"]
+
+
+# yt-dlp platform id -> cookie service in sdp.cookie_format._COOKIE_AUTH
+_COOKIE_HOSTS = (("twitter", ("x.com", "twitter.com")), ("reddit", ("reddit.com",)))
+
+
+def cookie_service(url):
+    if not url:
+        return None
+    plat = _platform(url)
+    if plat in ("instagram", "facebook", "tiktok", "youtube"):
+        return plat
+    try:
+        host = (urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return None
+    for svc, hosts in _COOKIE_HOSTS:
+        if any(host == h or host.endswith("." + h) for h in hosts):
+            return svc
+    return None
+
+
+def cookies_ready(service=None):
+    """A parsed cookies file with a login; for `service`, one that is still alive.
+
+    It used to be "the file exists and is not empty": YouTube-only, expired or
+    broken cookies all counted as ready and switched Instagram/Facebook to
+    yt-dlp-first for no reason.
+    Раніше це було «файл є і не порожній»: cookies лише від YouTube, прострочені
+    чи биті — усі вважались готовими й без причини перемикали
+    Instagram/Facebook на yt-dlp першим.
+    """
+    ok, info = cookie_state()
+    if not ok:
+        return False
+    if service is None:
+        return True
+    summary = (info.get("services") or {}).get(service)
+    if not summary:
+        return False
+    expires = summary.get("expires")
+    return not (expires and expires <= time.time())
+
+
+def cookies_for(url=None):
+    """Should yt-dlp get --cookies for this link?
+
+    Yes for any file that parses (a site outside our list may still need it),
+    no for an empty/broken file, and no when this very service's login has
+    expired — a dead session gets "log in" pages where anonymous works.
+    Так для будь-якого файла, що парситься; ні для порожнього/битого; ні,
+    коли саме для цього сервісу логін прострочений.
+    """
+    ok, info = cookie_state()
+    if not ok and info.get("reason") != "no_auth":
+        return False
+    service = cookie_service(url)
+    if service:
+        summary = (info.get("services") or {}).get(service)
+        if summary and summary.get("expires") and summary["expires"] <= time.time():
+            return False
+    return True
 
 
 _engine_state = {}       # (platform, engine) -> [failures in a row, open until]
@@ -1128,16 +1277,23 @@ def job_deadline(url):
 
 
 def engine_order(sid, svc):
-    """Engine order for a service. For Instagram/Facebook it adapts:
-    with cookies yt-dlp is stronger (stable 1080p, proper metadata),
-    without them Cobalt is the only thing that works at all.
-    Override from the panel: engine_pref = auto | cobalt | ytdlp."""
+    """Engine order for a service, decided per service, not by "any cookies".
+
+    Instagram: Cobalt first, always. yt-dlp hands back video-only formats for
+    public Reels, so with it first every reel cost a silent download before
+    Cobalt; it stays as the fallback for private posts with a live session.
+    Facebook: yt-dlp first only with a live Facebook login (Cobalt supports
+    public Facebook only), otherwise Cobalt.
+    Override from the panel: engine_pref = auto | cobalt | ytdlp.
+    Instagram: Cobalt завжди першим — yt-dlp для публічних Reels віддає
+    формати без звуку. Facebook: yt-dlp першим лише з живим логіном Facebook.
+    """
     engines = list(svc.get("engines", ("ytdlp", "cobalt")))
     if sid not in ("instagram", "facebook"):
         return engines
     pref = str(setting("engine_pref", "auto") or "auto").lower()
     if pref == "auto":
-        pref = "ytdlp" if cookies_ready() else "cobalt"
+        pref = "ytdlp" if sid == "facebook" and cookies_ready("facebook") else "cobalt"
     if pref in ("ytdlp", "cobalt"):
         engines = [pref] + [e for e in engines if e != pref]
     return engines
@@ -1156,7 +1312,7 @@ def cache_enabled():
 # instead of never matching again and sitting there until eviction.
 # Піднімається щоразу, коли міняється формат ключа, — щоб старі записи
 # викидались, а не висіли мертвим вантажем до витіснення.
-CACHE_FORMAT = 2
+CACHE_FORMAT = 3
 
 
 def _api_fingerprint():
@@ -1260,7 +1416,13 @@ def _ckey(url, audio):
     """
     if audio:
         return "a:%s:%s" % (_ABR.get() or "auto", url)
-    return "v:%s:%s" % (_QUALITY.get() or "auto", url)
+    # "auto" means whatever the caps are right now: raising MAX_HEIGHT must
+    # not keep serving the 720p copies made under the old cap.
+    # «auto» — це поточні капи: підняття MAX_HEIGHT не має й далі віддавати
+    # 720p-копії, зроблені під старим капом.
+    quality = _QUALITY.get() or "auto%d-%d" % (tunable("max_height"),
+                                               tunable("long_max_height"))
+    return "v:%s:%s" % (quality, url)
 
 
 def cache_get(url, audio):
@@ -1381,6 +1543,9 @@ def check_workdir_capacity():
         logger.info("Work dir: %s (%d MB)", WORK_DIR, total // mb)
 
 
+_last_db_prune = [float("-inf")]
+
+
 async def housekeeping_loop():
     """Sweep the in-memory bookkeeping and flush the cache to disk."""
     while True:
@@ -1389,6 +1554,12 @@ async def housekeeping_loop():
             prune_state()
             await cache_flush()
             await asyncio.to_thread(clean_retained_media)
+            if not LITE and time.monotonic() - _last_db_prune[0] > 6 * 3600:
+                _last_db_prune[0] = time.monotonic()
+                jobs, events = await asyncio.to_thread(
+                    _database.prune, JOB_RETENTION_DAYS, EVENT_RETENTION_DAYS)
+                if jobs or events:
+                    logger.info("Retention: removed %d old job(s), %d event(s)", jobs, events)
         except Exception:  # noqa: BLE001
             logger.exception("housekeeping failed")
 
@@ -1495,14 +1666,22 @@ async def resume_queued_jobs(bot):
 
 
 async def persist_progress_loop():
+    """Write the progress of every running job in ONE transaction.
+
+    One connection per job every 3 s was a lot of SQLite churn with a busy
+    queue; save_jobs() already takes a list.
+    Одне з'єднання на кожну джобу кожні 3 с — забагато для SQLite при
+    завантаженій черзі; save_jobs() і так приймає список.
+    """
     while True:
         await asyncio.sleep(3)
-        for job in list(_progress.values()):
-            if job["id"] in _job_tasks:
-                try:
-                    await save_job(dict(job))
-                except Exception:
-                    logger.exception("Could not persist job progress")
+        running = [dict(job) for job in list(_progress.values()) if job["id"] in _job_tasks]
+        if not running:
+            continue
+        try:
+            await save_jobs(running)
+        except Exception:
+            logger.exception("Could not persist job progress")
 
 
 async def job_stage(stage):
@@ -1833,6 +2012,8 @@ FLAGS = {
     "verify_deep":   lambda: VERIFY_DEEP,
     "thumbnails":    lambda: THUMBNAILS,
     "ytdlp_sleep":   lambda: YTDLP_SLEEP,
+    "prefer_h264":   lambda: PREFER_H264,
+    "ytdlp_preflight": lambda: YTDLP_PREFLIGHT,
     "eng_cobalt":    lambda: ENABLE_COBALT,
     "eng_tikwm":     lambda: ENABLE_TIKWM,
 }
@@ -2010,8 +2191,13 @@ def instagram_session_ready():
 
 
 def _is_long_youtube(url):
-    """Full YouTube video (watch) — heavy, allowed only in private chats."""
-    return "youtube.com/watch" in url.lower()
+    """Full YouTube video — heavy, allowed only in private chats.
+
+    youtu.be counts too: it used to slip past both the access check and the
+    long-video ladder (720/480/360 instead of up to 4K).
+    youtu.be теж: раніше він проходив повз перевірку доступу і довгу драбину.
+    """
+    return _is_full_youtube(url) and "music.youtube.com" not in url.lower()
 
 
 def _is_full_youtube(url):
@@ -2023,8 +2209,9 @@ def _is_full_youtube(url):
 def _expects_video(url):
     """URL that must yield a video (reel/short/watch) — an image is a failure."""
     u = url.lower()
-    return any(k in u for k in ("/reel/", "/reels/", "/video/", "/shorts/",
-                                "/watch", "/tv/", "/clip/"))
+    return any(k in u for k in ("/reel/", "/reels/", "/video/", "/videos/", "/shorts/",
+                                "/watch", "/tv/", "/clip/", "fb.watch/", "youtu.be/",
+                                "/live/"))
 
 
 def _is_youtube_music(url):
@@ -2103,6 +2290,19 @@ def _with_auth(args, url=None):
     return _downloaders._with_auth(args, url)
 
 
+def cobalt_quality():
+    """Height Cobalt should aim for in this job (see _TARGET_H)."""
+    return _TARGET_H.get() or tunable("max_height")
+
+
+async def ytdlp_preflight(url):
+    return await _downloaders.ytdlp_preflight(url)
+
+
+async def ytdlp_pick(info, height, fmt):
+    return await _downloaders.ytdlp_pick(info, height, fmt)
+
+
 @asynccontextmanager
 async def managed_process(args, **kwargs):
     async with process_runtime.managed_process(args, work_dir=WORK_DIR, media_gate=_media_gate, **kwargs) as proc:
@@ -2114,8 +2314,8 @@ async def capture_process(args, timeout):
                                                  download_limiter=download_semaphore)
 
 
-def _build_ytdlp_args(url, out_template, fmt):
-    return _downloaders._build_ytdlp_args(url, out_template, fmt)
+def _build_ytdlp_args(url, out_template, fmt, height=None, info=None):
+    return _downloaders._build_ytdlp_args(url, out_template, fmt, height, info)
 
 
 def _build_ytdlp_audio_args(url, out_template):
@@ -2157,8 +2357,8 @@ async def _run_ytdlp(args, work_dir, label, url):
     return await _downloaders._run_ytdlp(args, work_dir, label, url)
 
 
-async def ytdlp_download(url, height, fmt=None):
-    return await _downloaders.ytdlp_download(url, height, fmt)
+async def ytdlp_download(url, height, fmt=None, info=None):
+    return await _downloaders.ytdlp_download(url, height, fmt, info)
 
 
 # The video we just sent, kept aside so the separate MP3 can be cut out of it.
@@ -2499,8 +2699,9 @@ async def _do_process(bot, message, url, is_private, want_audio, plat, source):
         ladder = long_ladder() if long_video else quality_ladder()
         want_h = _QUALITY.get()
         if want_h:
-            # Requested cap first, then the usual lower rungs as fallback.
-            ladder = [want_h] + [h for h in (1440, 1080, 720, 480, 360) if h < want_h]
+            # Requested cap first, then every lower rung as fallback.
+            ladder = manual_ladder(want_h)
+        _TARGET_H.set(ladder[0])
         prefer_merge = bool(svc.get("merge"))
         dl_url = url.split("?", 1)[0] if svc.get("strip") else url
 
@@ -2544,12 +2745,25 @@ async def _do_process(bot, message, url, is_private, want_audio, plat, source):
             except Exception:  # noqa: BLE001
                 logger.info("soundtrack extraction failed: %s", dl_url)
 
+        async def _tell_silent():
+            """A video without sound is not a full success — say so.
+            Відео без звуку — не повний успіх, про це треба сказати."""
+            job = _JOB.get()
+            if job is not None:
+                job["silent"] = True
+            try:
+                await message.reply(t("silent_note"), disable_notification=True)
+            except Exception:  # noqa: BLE001
+                pass
+
         if story:
             # Cobalt rejects /stories/ outright. Keep story access failures out
             # of the shared Instagram circuit breaker: Reels may still work.
             result = await registry.run("ytdlp", EngineRequest(
                 bot, message, dl_url, False, tuple(ladder), prefer_merge))
             st = result.status
+            if st == "sent_silent":
+                await _tell_silent()
             if st in ("sent", "sent_silent"):
                 await _maybe_soundtrack()
             elif st == "fail":
@@ -2584,6 +2798,8 @@ async def _do_process(bot, message, url, is_private, want_audio, plat, source):
                     bot, message, dl_url, strict, tuple(ladder), prefer_merge))
                 if result.terminal:
                     engine_result(plat, eng, True)
+                    if result.status == "sent_silent":
+                        await _tell_silent()
                     if result.delivered:
                         await _maybe_soundtrack()
                     return result.status, source
@@ -3103,14 +3319,36 @@ def write_cobalt_cookies(text):
 
 
 
+def sync_cobalt_cookies():
+    """Give Cobalt the session of a cookies file that did not come via the bot.
+
+    write_cobalt_cookies() ran only after an upload through Telegram, so a
+    cookies.txt mounted from the host (a documented setup) left Cobalt logged
+    out while yt-dlp had the session. TikTok's short-lived cookies are dropped
+    from such a file here too.
+    write_cobalt_cookies() викликався лише після завантаження через Telegram,
+    тож змонтований з хоста cookies.txt лишав Cobalt розлогіненим.
+    """
+    if not COBALT_COOKIES_PATH or not cookies_ready():
+        return 0
+    try:
+        text = Path(COOKIES_FILE).read_text(encoding="utf-8-sig")
+    except OSError:
+        return 0
+    return write_cobalt_cookies(strip_volatile_cookies(text)[0])
+
+
 def store_cookies(text):
     """Write the cookies file with tight permissions. Returns the path."""
     text, _ = strip_volatile_cookies(text)
     ok, info = parse_cookies_txt(text)
     if not ok:
         raise ValueError("Invalid cookies file: " + info.get("reason", "invalid"))
-    if not text.startswith(("# Netscape HTTP Cookie File", "# HTTP Cookie File")):
-        text = "# Netscape HTTP Cookie File\n" + text
+    # Rebuilt from the lines that parse: Python's cookie reader (and the
+    # check below) rejects a whole file over one odd line or a BOM.
+    # Зібраний з рядків, що парсяться: читач cookies у Python (і перевірка
+    # нижче) відкидає весь файл через один дивний рядок чи BOM.
+    text = normalize_cookies_txt(text)
     # Validate using the actual Netscape reader before replacing a working file.
     path = Path(COOKIES_FILE)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -3297,6 +3535,27 @@ async def probe_http(url, timeout=5):
         return False
 
 
+async def readiness():
+    """Dependencies a download needs. None = not configured / not applicable."""
+    free = free_space()
+    checks = {
+        "db": bool(_db_healthy) if not LITE else None,
+        "disk": None if free is None else free >= MIN_FREE_SPACE,
+        "ffmpeg": shutil.which("ffmpeg") is not None,
+        "cobalt": None,
+        "po_provider": None,
+    }
+    probes = []
+    if cobalt_on() and COBALT_API_URL:
+        probes.append(("cobalt", COBALT_API_URL))
+    if POT_PROVIDER_URL:
+        probes.append(("po_provider", POT_PROVIDER_URL.rstrip("/") + "/ping"))
+    results = await asyncio.gather(*(probe_http(u, timeout=3) for _, u in probes))
+    for (name, _), ok in zip(probes, results):
+        checks[name] = ok
+    return checks
+
+
 async def self_check(bot, me):
     """Say out loud what is wired up and what silently is not.
 
@@ -3428,6 +3687,10 @@ async def shutdown(bot):
                            len(pending), SHUTDOWN_GRACE)
     cache_flush_sync()
     try:
+        await _downloaders.close()
+    except Exception:  # noqa: BLE001
+        pass
+    try:
         await bot.session.close()
     except Exception:  # noqa: BLE001
         pass
@@ -3457,9 +3720,12 @@ async def main():
         bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=None))
     bot.session.middleware(FloodMiddleware())
     await resume_queued_jobs(bot)
-    logger.info("Instagram/Facebook engines: %s (cookies: %s)",
+    logger.info("Instagram/Facebook engines: %s / %s (cookies: %s)",
                 " -> ".join(engine_order("instagram", SERVICES["instagram"])),
-                "yes" if cookies_ready() else "no")
+                " -> ".join(engine_order("facebook", SERVICES["facebook"])),
+                ", ".join(s for s in ("instagram", "facebook", "youtube", "tiktok")
+                          if cookies_ready(s)) or "none")
+    sync_cobalt_cookies()
     logger.info("Flood control: %d retries, %.1fs between sends per chat",
                 tunable("flood_retries"), tunable("chat_interval"))
     me = await bot.get_me()
@@ -3520,7 +3786,7 @@ async def main():
         except (NotImplementedError, RuntimeError):
             pass          # Windows has no such thing; polling just ends on Ctrl+C
 
-    await bot.delete_webhook(drop_pending_updates=True)
+    await bot.delete_webhook(drop_pending_updates=DROP_PENDING_UPDATES)
     polling = spawn(dp.start_polling(bot, handle_signals=False))
     await asyncio.wait([polling, spawn(stopping.wait())],
                        return_when=asyncio.FIRST_COMPLETED)
@@ -3557,6 +3823,10 @@ _downloaders = downloaders.Downloaders(downloaders.Dependencies(
     cobalt_request=lambda *args, **kwargs: cobalt_request(*args, **kwargs),
     common_ytdlp=lambda *args, **kwargs: common_ytdlp(*args, **kwargs),
     cookies_ready=lambda *args, **kwargs: cookies_ready(*args, **kwargs),
+    cookies_for=lambda *args, **kwargs: cookies_for(*args, **kwargs),
+    cobalt_quality=lambda *args, **kwargs: cobalt_quality(*args, **kwargs),
+    ytdlp_preflight=lambda *args, **kwargs: ytdlp_preflight(*args, **kwargs),
+    ytdlp_pick=lambda *args, **kwargs: ytdlp_pick(*args, **kwargs),
     deliver_file=lambda *args, **kwargs: deliver_file(*args, **kwargs),
     download_file=lambda *args, **kwargs: download_file(*args, **kwargs),
     ffmpeg_extract_mp3=lambda *args, **kwargs: ffmpeg_extract_mp3(*args, **kwargs),
@@ -3667,6 +3937,7 @@ _http_routes = http_routes.HttpRoutes(http_routes.Dependencies(
     get__api_hits=lambda: _api_hits,
     get__cache=lambda: _cache,
     get__db_healthy=lambda: _db_healthy,
+    readiness=lambda *args, **kwargs: readiness(*args, **kwargs),
     get__job_tasks=lambda: _job_tasks,
     get__progress=lambda: _progress,
     get__restoring=lambda: _restoring,
@@ -3688,6 +3959,7 @@ _telegram_handlers = telegram_handlers.TelegramHandlers(telegram_handlers.Depend
     check_cookie_authentication=lambda *args, **kwargs: check_cookie_authentication(*args, **kwargs),
     check_updates=lambda *args, **kwargs: check_updates(*args, **kwargs),
     cookie_days_display=lambda *args, **kwargs: cookie_days_display(*args, **kwargs),
+    cookies_status=lambda *args, **kwargs: cookies_status(*args, **kwargs),
     cookies_ready=lambda *args, **kwargs: cookies_ready(*args, **kwargs),
     db_stats_sync=lambda *args, **kwargs: db_stats_sync(*args, **kwargs),
     expand_targets=lambda *args, **kwargs: expand_targets(*args, **kwargs),

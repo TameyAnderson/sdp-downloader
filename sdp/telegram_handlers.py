@@ -25,6 +25,7 @@ class Dependencies:
     check_cookie_authentication: Callable[..., Any]
     check_updates: Callable[..., Any]
     cookie_days_display: Callable[..., Any]
+    cookies_status: Callable[..., Any]
     cookies_ready: Callable[..., Any]
     db_stats_sync: Callable[..., Any]
     expand_targets: Callable[..., Any]
@@ -146,7 +147,9 @@ class TelegramHandlers:
             await message.reply(
                 self.deps.t("ck_no_auth")
                 if info.get("reason") == "no_auth"
-                else self.deps.t("ck_bad"),
+                else self.deps.t("ck_bad")
+                + (self.deps.t("ck_bad_at", n=info["first_bad_line"])
+                   if info.get("first_bad_line") else ""),
                 disable_notification=True,
             )
             return
@@ -161,7 +164,13 @@ class TelegramHandlers:
             info["count"],
             dropped,
         )
-        await asyncio.to_thread(self.deps.set_setting_sync, "ck_state", "ok")
+        # The real state: an already-expired file must not be marked "ok" and
+        # then trigger "TIME TO UPDATE" again on the next check.
+        # Справжній стан: уже прострочений файл не можна позначати «ok», щоб
+        # наступна перевірка знову не слала «ЧАС ОНОВИТИ».
+        await asyncio.to_thread(
+            self.deps.set_setting_sync, "ck_state",
+            self.deps.cookies_status().get("state") or "ok")
         await asyncio.to_thread(self.deps.settings_load_sync)
         await message.reply(
             self.deps.t(
@@ -260,7 +269,9 @@ class TelegramHandlers:
             await message.reply(
                 self.deps.t("ck_no_auth")
                 if info.get("reason") == "no_auth"
-                else self.deps.t("ck_bad"),
+                else self.deps.t("ck_bad")
+                + (self.deps.t("ck_bad_at", n=info["first_bad_line"])
+                   if info.get("first_bad_line") else ""),
                 disable_notification=True,
             )
             return
@@ -276,7 +287,13 @@ class TelegramHandlers:
             ",".join(info["auth"]),
             dropped,
         )
-        await asyncio.to_thread(self.deps.set_setting_sync, "ck_state", "ok")
+        # The real state: an already-expired file must not be marked "ok" and
+        # then trigger "TIME TO UPDATE" again on the next check.
+        # Справжній стан: уже прострочений файл не можна позначати «ok», щоб
+        # наступна перевірка знову не слала «ЧАС ОНОВИТИ».
+        await asyncio.to_thread(
+            self.deps.set_setting_sync, "ck_state",
+            self.deps.cookies_status().get("state") or "ok")
         await asyncio.to_thread(self.deps.settings_load_sync)
         await message.reply(
             self.deps.t(
@@ -366,8 +383,12 @@ def register_handlers(dp, handlers):
                 and (
                     s.lstrip().startswith("# Netscape")
                     or s.lstrip().startswith("# HTTP Cookie File")
-                    or ("\t" in s and ".instagram.com" in s)
-                    or ("\t" in s and "sessionid" in s)
+                    # A pasted export of any supported site, not only Instagram:
+                    # a YouTube-only paste used to fall through to the link
+                    # handler and vanish without a word.
+                    or ("\t" in s and any(k in s for k in (
+                        ".instagram.com", "sessionid", ".youtube.com", ".google.com",
+                        ".tiktok.com", ".facebook.com", "auth_token", "reddit_session")))
                 )
             )
         )

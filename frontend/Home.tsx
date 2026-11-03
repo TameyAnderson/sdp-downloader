@@ -167,7 +167,7 @@ export function Home({
             >
               <option value="">{text("Авто", "Auto")}</option>
               {(mode === "video"
-                ? [360, 480, 720, 1080, 1440, 2160]
+                ? [360, 480, 720, 1080, 1440, 2160, 4320]
                 : [128, 192, 256, 320]
               ).map((n) => (
                 <option key={n} value={n}>

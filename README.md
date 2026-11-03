@@ -130,7 +130,7 @@ then **Deploy the stack**.
   downloaded, so it costs no second request.
 - **Photo posts and photo carousels**: a post with pictures instead of a video
   is sent as an album rather than reported as a failure.
-- Quality ladder 4K → 2K → 1080 → 720, plus manual quality and bitrate selection.
+- Quality ladder 4K → 2K → 1080 → 720 → 480 → 360 (by the short side, so vertical clips get real 720p/1080p), plus manual quality and bitrate selection.
 
 ### The panel (Mini App)
 

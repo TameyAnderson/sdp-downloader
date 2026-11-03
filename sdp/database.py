@@ -84,8 +84,15 @@ class Database:
             clauses.append("status=?")
             params.append(status)
         if search:
-            clauses.append("json_extract(payload,'$.url') LIKE ? ESCAPE '\\'")
-            params.append("%" + search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%")
+            # The title and the source too, not only the link: people remember
+            # "that video about engines", not its URL.
+            # Ще й назва та джерело, а не лише посилання: люди пам'ятають
+            # «те відео про двигуни», а не його URL.
+            like = "%" + search.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+            clauses.append("(json_extract(payload,'$.url') LIKE ? ESCAPE '\\' "
+                           "OR json_extract(payload,'$.title') LIKE ? ESCAPE '\\' "
+                           "OR json_extract(payload,'$.source') LIKE ? ESCAPE '\\')")
+            params.extend((like, like, like))
         where = " WHERE " + " AND ".join(clauses) if clauses else ""
         async with aiosqlite.connect(self.path(), timeout=10) as con:
             cursor = await con.execute("SELECT payload FROM jobs" + where +
@@ -108,6 +115,30 @@ class Database:
                                   (job["status"], job["updated"], json.dumps(job), job["id"]))
             await con.commit()
 
+
+    def prune(self, job_days, event_days):
+        """Drop finished jobs / old events past their retention. Returns counts.
+
+        Without it both tables grew forever on a bot used every day.
+        Без цього обидві таблиці росли безмежно на боті, яким користуються щодня.
+        """
+        con = self.connection()
+        now = time.time()
+        jobs = events = 0
+        if job_days and job_days > 0:
+            jobs = con.execute(
+                "DELETE FROM jobs WHERE updated<? AND status IN "
+                "('done','error','toobig','cancelled','interrupted')",
+                (now - job_days * 86400,)).rowcount
+        if event_days and event_days > 0:
+            events = con.execute("DELETE FROM events WHERE ts<?",
+                                 (int(now - event_days * 86400),)).rowcount
+        con.commit()
+        try:
+            con.execute("PRAGMA optimize")
+        except sqlite3.Error:
+            pass
+        return jobs, events
 
     def query(self, sql, params=()):
         try:

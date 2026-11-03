@@ -1,0 +1,160 @@
+name: Publish image
+
+# Builds the image and pushes it to the container registry of THIS Forgejo
+# (Packages tab of the owner), not to ghcr.io.
+# Збирає образ і пушить у реєстр контейнерів ЦЬОГО Forgejo (вкладка Packages
+# власника), а не в ghcr.io.
+#
+#   push to main  -> <forgejo-host>/<owner>/sdp-downloader:edge
+#   tag v1.2.3    -> :v1.2.3, :1.2.3, :1.2, :1, :latest + a Forgejo release
+#
+# One-time setup / Налаштувати один раз:
+#   1. Secret REGISTRY_TOKEN = a Forgejo access token with package:write
+#      (+ repository:write for releases). Settings -> Actions -> Secrets.
+#      Секрет REGISTRY_TOKEN = токен Forgejo з правом package:write
+#      (+ repository:write для релізів).
+#   2. The runner must reach a Docker daemon: in forgejo-runner's config.yml
+#      set container.docker_host: automount (or mount /var/run/docker.sock).
+#      Раннер має бачити Docker: у config.yml forgejo-runner постав
+#      container.docker_host: automount (або змонтуй /var/run/docker.sock).
+#   3. Forgejo here is plain HTTP, so on the servers that PULL the image add the
+#      registry to "insecure-registries" in /etc/docker/daemon.json.
+#      Forgejo тут по HTTP, тож на серверах, які ТЯГНУТЬ образ, додай реєстр у
+#      "insecure-registries" в /etc/docker/daemon.json.
+# Optional variable PLATFORMS (default linux/amd64), e.g. linux/amd64,linux/arm64.
+# Необов'язкова змінна PLATFORMS (типово linux/amd64).
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  schedule:
+    - cron: "0 5 * * 1"
+  workflow_dispatch:
+
+# CI (ci.yml) runs on the same push by itself; the smoke test below is what
+# keeps a broken image out of the registry.
+# CI (ci.yml) запускається на тому самому push сам; не пустити зламаний образ
+# у реєстр — завдання smoke-тесту нижче.
+
+jobs:
+  build:
+    name: Build and push
+    runs-on: docker
+    container:
+      image: ghcr.io/catthehacker/ubuntu:act-22.04
+    timeout-minutes: 60
+
+    steps:
+      - uses: https://code.forgejo.org/actions/checkout@v4
+
+      - name: Work out names and tags
+        id: meta
+        run: |
+          host="${GITHUB_SERVER_URL#*://}"; host="${host%/}"
+          owner="$(echo "${GITHUB_REPOSITORY_OWNER}" | tr '[:upper:]' '[:lower:]')"
+          image="$host/$owner/sdp-downloader"
+          tags=""
+          ref="${GITHUB_REF}"
+          if [ "${ref#refs/tags/v}" != "$ref" ]; then
+            v="${ref#refs/tags/v}"
+            tags="$image:v$v,$image:$v,$image:latest"
+            case "$v" in
+              *.*.*) major="${v%%.*}"; rest="${v#*.}"; minor="${rest%%.*}"
+                     tags="$tags,$image:$major.$minor,$image:$major" ;;
+            esac
+          else
+            tags="$image:edge"
+          fi
+          echo "host=$host" >> "$GITHUB_OUTPUT"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "tags=$tags" >> "$GITHUB_OUTPUT"
+          echo "first=${tags%%,*}" >> "$GITHUB_OUTPUT"
+          echo "Tags: $tags"
+
+      # Forgejo on plain HTTP: BuildKit has to be told so, and `docker login`
+      # would refuse an HTTP registry, so the credentials go straight into the
+      # config that buildx reads.
+      # Forgejo по HTTP: BuildKit треба про це сказати, а `docker login`
+      # відмовиться від HTTP-реєстру, тож облікові дані йдуть прямо в конфіг,
+      # який читає buildx.
+      - name: Registry credentials
+        env:
+          TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "::error::Secret REGISTRY_TOKEN is not set (Forgejo token with package:write)."
+            exit 1
+          fi
+          mkdir -p ~/.docker
+          auth=$(printf '%s:%s' "${GITHUB_ACTOR}" "$TOKEN" | base64 -w0)
+          printf '{"auths":{"%s":{"auth":"%s"}}}' "${{ steps.meta.outputs.host }}" "$auth" > ~/.docker/config.json
+
+      - uses: https://github.com/docker/setup-qemu-action@v3
+      - uses: https://github.com/docker/setup-buildx-action@v3
+        with:
+          buildkitd-config-inline: |
+            [registry."${{ steps.meta.outputs.host }}"]
+              http = true
+              insecure = true
+
+      # Smoke test BEFORE publishing: a broken image never reaches the registry.
+      # Smoke-тест ДО публікації: зламаний образ не потрапляє в реєстр.
+      - name: Build for the smoke test
+        uses: https://github.com/docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: sdp-downloader:smoke
+          cache-from: type=registry,ref=${{ steps.meta.outputs.image }}:buildcache
+
+      - name: Smoke test
+        run: |
+          docker run --rm --entrypoint sh sdp-downloader:smoke -c '
+            set -e
+            ffmpeg -version  > /dev/null
+            ffprobe -version > /dev/null
+            deno --version   > /dev/null
+            yt-dlp --version
+            # Без curl_cffi TikTok відповідає 403 навіть з дійсними cookies.
+            # Without curl_cffi TikTok answers 403 even with valid cookies.
+            yt-dlp --list-impersonate-targets | grep -qi chrome
+            python -c "import aiogram, aiohttp; print(\"aiogram\", aiogram.__version__)"
+            BOT_TOKEN=1:test python -c "
+          import importlib.util, os
+          os.environ.setdefault(\"STATS_DB\", \"/tmp/t.db\")
+          spec = importlib.util.spec_from_file_location(\"bot\", \"/app/bot.py\")
+          m = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(m)
+          print(\"services:\", len(m.SERVICES), \"| i18n keys:\", len(m.T[\"uk\"]))
+          "'
+
+      - name: Build and push
+        uses: https://github.com/docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ vars.PLATFORMS || 'linux/amd64' }}
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: |
+            org.opencontainers.image.title=s.d.p downloader
+            org.opencontainers.image.description=Self-hosted Telegram bot for downloading video and audio
+            org.opencontainers.image.licenses=MIT
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+          cache-from: type=registry,ref=${{ steps.meta.outputs.image }}:buildcache
+          cache-to: type=registry,ref=${{ steps.meta.outputs.image }}:buildcache,mode=max
+
+      - name: Create the release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+        run: |
+          body=$(printf 'Image: `%s`\n\nFull edition: docker-compose.yml + .env.example. Lite: docker-compose.lite.yml + .env.lite.example. Set SDP_IMAGE to the image above.' "${{ steps.meta.outputs.first }}")
+          python3 - "$body" > /tmp/release.json <<'PY'
+          import json, os, sys
+          print(json.dumps({"tag_name": os.environ["GITHUB_REF_NAME"],
+                            "name": os.environ["GITHUB_REF_NAME"], "body": sys.argv[1]}))
+          PY
+          curl -fsS -X POST -H "Authorization: token $TOKEN" -H "Content-Type: application/json" \
+            --data @/tmp/release.json \
+            "${GITHUB_SERVER_URL}/api/v1/repos/${GITHUB_REPOSITORY}/releases"

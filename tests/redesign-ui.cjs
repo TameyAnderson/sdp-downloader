@@ -321,8 +321,8 @@ const check = (value, message) => {
       "history error recoverable",
     );
     const preview = await browser.newPage();
-    failHistory=false;live=true;await page.reload();await page.locator('md-linear-progress').waitFor();
-    check(await page.locator('md-linear-progress').evaluate(el=>el.value===.42),'real Material progress value');
+    failHistory=false;live=true;await page.reload();await page.locator('progress.linear-progress').waitFor();
+    check(await page.locator('progress.linear-progress').evaluate(el=>el.value===.42),'progress value');
     await page.locator('#page-home .job-summary').click();
     await Promise.all([page.waitForResponse(r=>r.url().endsWith('/cancel')),page.getByRole('button',{name:'Cancel',exact:true}).click()]);
     check(posts.some(p=>p.path==='/api/jobs/live1/cancel'),'cancel uses scoped job API');

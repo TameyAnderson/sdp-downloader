@@ -37,6 +37,8 @@ class FailureKind(StrEnum):
     NETWORK = "network"
     EXTRACTOR = "extractor"
     RESOURCE = "resource"
+    BOTCHECK = "botcheck"
+    COOKIES = "cookies_broken"
     UNKNOWN = "unknown"
 
 
@@ -59,6 +61,8 @@ class JobView(BaseModel):
     pct: float | None = None
     url: str | None = None
     failure: FailureInfo | None = None
+    resolution: str | None = None
+    silent: bool | None = None
 
 
 class HistoryResponse(BaseModel):

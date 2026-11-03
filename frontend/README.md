@@ -34,7 +34,7 @@ React renders text safely; raw API HTML is never inserted. History URLs only all
 HTTP(S). Telegram initData is sent in the existing header/body, never persisted.
 Role-based visibility is not authorization: the server still checks each operation.
 
-Material Web is used for progress indicators. Other React controls use semantic
+The progress indicator is a native <progress> styled with M3 tokens (Material Web was dropped); all React controls use semantic
 HTML with shared M3 tokens; this is not a Jetpack Compose or full Expressive port.
 Motion supplies navigation/entry transitions and honors reduced-motion preferences.
 

@@ -88,6 +88,8 @@ export const jobSchema = z
     url: z.string().nullable().optional(),
     title: z.string().nullable().optional(),
     delivery_uncertain: z.boolean().optional(),
+    resolution: z.string().nullable().optional(),
+    silent: z.boolean().nullable().optional(),
     failure: z
       .object({ message_key: z.string() })
       .passthrough()

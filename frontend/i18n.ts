@@ -72,6 +72,7 @@ export const I: Record<string, Record<string, string>> = {
     fl_thumbnails: "Мініатюри до відео",
     fl_verify: "Перевіряти файл перед відправкою",
     fl_deep: "Глибока перевірка (повний декод)",
+    fl_h264: "Сумісність з iPhone (H.264/AAC за однакової якості)",
     fl_sleep: "Паузи між запитами yt-dlp",
     verify_hint:
       "Перевірка відсіює биті й німі файли. Вимикай лише щоб зрозуміти, чому щось відхилило.",
@@ -267,6 +268,7 @@ export const I: Record<string, Record<string, string>> = {
     fl_thumbnails: "Video thumbnails",
     fl_verify: "Verify the file before sending",
     fl_deep: "Deep check (full decode)",
+    fl_h264: "iPhone compatibility (H.264/AAC at equal quality)",
     fl_sleep: "Pauses between yt-dlp requests",
     verify_hint:
       "Verification rejects broken and silent files. Turn it off only to see why something was rejected.",

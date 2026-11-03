@@ -38,6 +38,33 @@ class TestMiniAppAssets(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.headers["Cache-Control"], "no-cache")
         self.assertEqual(response.headers["X-Content-Type-Options"], "nosniff")
 
+    async def test_bundle_is_gzipped_and_revalidated_with_etag(self):
+        response = await self.client.get("/assets/material.js",
+                                         headers={"Accept-Encoding": "gzip"})
+        self.assertEqual(response.headers.get("Content-Encoding"), "gzip")
+        etag = response.headers["ETag"]
+        again = await self.client.get("/assets/material.js", headers={"If-None-Match": etag})
+        self.assertEqual(again.status, 304)
+
+    async def test_page_has_a_csp_that_allows_its_own_launcher(self):
+        import base64
+        import hashlib
+        script = "console.log(1)"
+        (self.root / "index.html").write_text("<script>%s</script>" % script, encoding="utf-8")
+        response = await self.client.get("/")
+        csp = response.headers["Content-Security-Policy"]
+        digest = base64.b64encode(hashlib.sha256(script.encode()).digest()).decode()
+        self.assertIn("'sha256-%s'" % digest, csp)
+        self.assertNotIn("'unsafe-inline'", csp.split("script-src", 1)[1].split(";", 1)[0])
+        self.assertEqual(response.headers["Referrer-Policy"], "no-referrer")
+
+    async def test_ready_reports_dependencies(self):
+        with patch.object(self.bot, "probe_http", AsyncMock(return_value=False)):
+            response = await self.client.get("/ready")
+        body = await response.json()
+        self.assertIn("ffmpeg", body["checks"])
+        self.assertEqual(response.status, 503)
+
     async def test_no_directory_or_secret_access(self):
         for target in ("/assets/", "/assets/bot.py", "/assets/.env", "/assets/static/material.js"):
             with self.subTest(target=target):

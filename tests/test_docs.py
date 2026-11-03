@@ -120,6 +120,10 @@ class TestNoStaleNames(unittest.TestCase):
         for path in list(ROOT.glob("*.md")) + list(ROOT.glob("*.yml")) \
                 + list((ROOT / "docs").glob("*.md")) + [ROOT / ".env.example",
                                                         ROOT / ".env.lite.example"]:
+            if path.name.startswith("HANDOFF_MANIFEST"):
+                # Local hand-off note kept out of git (.git/info/exclude),
+                # a historical record like notes/: not repository text.
+                continue
             text = path.read_text(encoding="utf-8")
             # The roadmap has a "Rejected" section where dropped things are
             # mentioned on purpose, as a record of decisions. Cut it off.

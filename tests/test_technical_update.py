@@ -56,7 +56,11 @@ def test_legacy_cookie_date_is_unknown(bot):
     Path(bot.COOKIES_FILE).write_text(COOKIE, encoding="utf-8")
     assert bot.cookies_status()["updated"] is None
     assert bot.cookies_status()["authentication"] == "unverified"
-    assert bot.cookies_status()["days"] is None
+    # No upload date invents no 90-day countdown, but the expiry written in
+    # the file itself still counts: a mounted file must get its reminder.
+    assert bot.cookies_status()["expiry_basis"] == "file"
+    assert bot.cookies_status()["expires"] == 2000000000
+    assert bot.cookies_status()["days"] > 0
 
 
 def test_cookie_refresh_policy_uses_persisted_age(bot, monkeypatch):

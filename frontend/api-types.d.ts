@@ -304,7 +304,7 @@ export interface components {
          * FailureKind
          * @enum {string}
          */
-        FailureKind: "auth_required" | "unavailable" | "rate_limited" | "network" | "extractor" | "resource" | "unknown";
+        FailureKind: "auth_required" | "unavailable" | "rate_limited" | "network" | "extractor" | "resource" | "botcheck" | "cookies_broken" | "unknown";
         /** JobView */
         JobView: {
             /** Id */
@@ -335,6 +335,16 @@ export interface components {
             url: string | null;
             /** @default null */
             failure: components["schemas"]["FailureInfo"] | null;
+            /**
+             * Resolution
+             * @default null
+             */
+            resolution: string | null;
+            /**
+             * Silent
+             * @default null
+             */
+            silent: boolean | null;
         } & {
             [key: string]: unknown;
         };
