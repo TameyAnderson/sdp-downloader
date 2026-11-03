@@ -768,6 +768,9 @@ T = {
         "lite_private": ("Я працюю в групах. Додай мене в чат — і я качатиму звідти\nкороткі відео з посилань."),
         "err_timeout": "час очікування вичерпано.",
         "err_rate": "⏳ Сервіс тимчасово обмежив запити. Спробуй пізніше.",
+        "err_ig_blocked": ("📷 Instagram не віддав пост: він не прийняв сесію з cookies "
+                           "(відкликана чи потрібне підтвердження) або притиснув IP сервера. "
+                           "Власнику: /cookies check і, якщо треба, свіжі cookies."),
         "err_botcheck": ("🤖 YouTube вимагає підтвердити, що це не бот. Це перевірка "
                          "сервера (PO-токен/IP), а не закритий пост — спробуй пізніше."),
         "err_cookies_broken": ("🍪 Файл cookies бота пошкоджений, тож його тимчасово "
@@ -860,6 +863,9 @@ T = {
         "lite_private": ("I work in groups. Add me to a chat and I will grab\nshort videos from the links posted there."),
         "err_timeout": "timed out.",
         "err_rate": "⏳ The service is limiting requests. Try again later.",
+        "err_ig_blocked": ("📷 Instagram refused the post: it did not accept the cookies "
+                           "session (revoked or a checkpoint) or throttles the server IP. "
+                           "Owner: /cookies check and fresh cookies if needed."),
         "err_botcheck": ("🤖 YouTube wants proof this is not a bot. It is a check on the "
                          "server (PO token/IP), not a private post — try again later."),
         "err_cookies_broken": ("🍪 The bot's cookies file is broken, so it was left out. "
@@ -2807,7 +2813,8 @@ async def _do_process(bot, message, url, is_private, want_audio, plat, source):
                         {"err_private", "err_age", "err_geo", "err_gone", "no_space"}):
                     engine_result(plat, eng, False)
         reason = _FAIL_REASON.get() or (_JOB.get() or {}).get("failure_reason")
-        if reason in {"err_private", "err_age", "err_geo", "err_gone", "no_space", "err_rate"}:
+        if reason in {"err_private", "err_age", "err_geo", "err_gone", "no_space", "err_rate",
+                      "err_ig_blocked", "err_botcheck", "err_cookies_broken"}:
             await message.reply(t(reason))
             return "fail", source
         if (await registry.run("cobalt_secondary", EngineRequest(bot, message, dl_url, strict=False))).delivered:

@@ -68,6 +68,16 @@ _FAIL_PATTERNS = (
 def classify_failure(text):
     """Map an engine's complaint onto an i18n key."""
     low = (text or "").lower()
+    # Instagram answers a login/challenge page instead of JSON when it does not
+    # accept the session (revoked, checkpoint) or throttles the IP. yt-dlp then
+    # says "Failed to parse JSON" and "please report this issue", which read
+    # like a site change and sent people to wait for a yt-dlp update.
+    # Instagram віддає сторінку логіну/перевірки замість JSON, коли не приймає
+    # сесію (відкликана, checkpoint) або притискає IP. yt-dlp тоді пише
+    # "Failed to parse JSON" і "please report this issue", що виглядало як
+    # зміна сайту й відправляло чекати оновлення yt-dlp.
+    if "[instagram]" in low and "failed to parse json" in low:
+        return "err_ig_blocked"
     for key, needles in _FAIL_PATTERNS:
         if any(n in low for n in needles):
             return key
@@ -78,7 +88,7 @@ def failure_info(text):
     key = classify_failure(text)
     kind = {
         "err_private": FailureKind.AUTH, "err_age": FailureKind.AUTH,
-        "err_botcheck": FailureKind.BOTCHECK, "err_cookies_broken": FailureKind.COOKIES,
+        "err_botcheck": FailureKind.BOTCHECK, "err_ig_blocked": FailureKind.AUTH, "err_cookies_broken": FailureKind.COOKIES,
         "err_gone": FailureKind.UNAVAILABLE, "err_geo": FailureKind.UNAVAILABLE,
         "err_rate": FailureKind.RATE_LIMIT, "err_network": FailureKind.NETWORK,
         "err_extractor": FailureKind.EXTRACTOR, "no_space": FailureKind.RESOURCE,

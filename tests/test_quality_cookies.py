@@ -335,3 +335,32 @@ class TestDownloadRetry(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestInstagramSessionRefused(unittest.IsolatedAsyncioTestCase):
+    """Live log 2026-11-03: Cobalt fetch.empty, then yt-dlp "Failed to parse
+    JSON" on every rung, then a photo lookup failing the same way."""
+
+    TEXT = ('ERROR: [Instagram] DemoTYbIPI1: Failed to parse JSON (caused by '
+            'JSONDecodeError("Expecting value")); please report this issue on ...')
+
+    def test_is_not_read_as_a_site_change(self):
+        self.assertEqual(classify_failure(self.TEXT), "err_ig_blocked")
+        self.assertEqual(failure_info(self.TEXT).kind, "auth_required")
+        bot = load_bot()
+        for lang in ("uk", "en"):
+            self.assertIn("err_ig_blocked", bot.T[lang])
+
+    async def test_unreadable_page_is_not_retried_per_rung(self):
+        bot = load_bot(YTDLP_PREFLIGHT=1)
+
+        async def fail(*args):
+            bot.note_failure("ERROR: Unable to extract data")
+            return None, "x"
+
+        with (patch.object(bot, "ytdlp_preflight", AsyncMock(return_value=False)),
+              patch.object(bot, "ytdlp_download", side_effect=fail) as download):
+            status, _ = await bot.try_ytdlp_send(
+                None, SimpleNamespace(reply=AsyncMock()), REEL, [720, 480, 360], False)
+        self.assertEqual(status, "fail")
+        self.assertEqual(download.await_count, 1)

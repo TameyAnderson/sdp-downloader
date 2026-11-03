@@ -417,9 +417,12 @@ class Downloaders:
     async def ytdlp_preflight(self, url):
         """Extract the page once (-J) and keep the JSON for every later step.
 
-        Returns the path of the info JSON, or None when it is not worth it
-        (a playlist/carousel, a failure — the plain download path then runs
-        and reports the error as before).
+        Returns the path of the info JSON; None when it does not apply (off,
+        a playlist/carousel); False when the page itself could not be read —
+        then a lower rung cannot help, the same extraction fails again.
+        Шлях до info JSON; None — не застосовується (вимкнено,
+        плейлист/карусель); False — сторінку не вдалося прочитати, і нижча
+        сходинка не допоможе: та сама екстракція впаде знову.
         Розбирає сторінку один раз (-J) і зберігає JSON для всіх наступних
         кроків. None — коли не варто (плейлист/карусель, збій): тоді йде
         звичайне завантаження і повідомляє помилку як раніше.
@@ -437,7 +440,7 @@ class Downloaders:
         except Exception:
             self.deps.get_logger().info("preflight failed, plain download: %s", url)
             shutil.rmtree(work_dir, ignore_errors=True)
-            return None
+            return False
         if not isinstance(data, dict) or data.get("_type", "video") != "video" \
                 or not data.get("formats"):
             shutil.rmtree(work_dir, ignore_errors=True)
@@ -1225,6 +1228,8 @@ class Downloaders:
                 else (self.deps._combined_fmt, self.deps._merge_fmt)
             )
             info = await self.deps.ytdlp_preflight(dl_url)
+            unreadable = info is False
+            info = info or None
             trimmed = bool(self.deps.get__TRIM().get())
             limit = self.deps.get_MAX_FILE_SIZE()
             tried = set()
@@ -1275,7 +1280,17 @@ class Downloaders:
                             "err_gone",
                             "err_rate",
                             "err_botcheck",
+                            "err_ig_blocked",
+                            "err_cookies_broken",
                         }:
+                            return ("fail", None)
+                        if unreadable:
+                            # The preflight could not read the page and the
+                            # download just failed too: 360p would fail the
+                            # same way. This was 3 more identical requests.
+                            # Preflight не прочитав сторінку, і завантаження
+                            # теж упало: 360p впаде так само. Раніше це були
+                            # ще 3 однакові запити.
                             return ("fail", None)
                         if self.deps.get__FAIL_REASON().get() == "no_space":
                             self.deps.get_logger().error(
