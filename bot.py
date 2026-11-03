@@ -2813,8 +2813,12 @@ async def _do_process(bot, message, url, is_private, want_audio, plat, source):
                         {"err_private", "err_age", "err_geo", "err_gone", "no_space"}):
                     engine_result(plat, eng, False)
         reason = _FAIL_REASON.get() or (_JOB.get() or {}).get("failure_reason")
+        # Not err_ig_blocked: the post may be photos, and the photo lookup below
+        # retries without the refused session.
+        # Не err_ig_blocked: у пості можуть бути фото, а пошук фото нижче
+        # повторює запит без відхиленої сесії.
         if reason in {"err_private", "err_age", "err_geo", "err_gone", "no_space", "err_rate",
-                      "err_ig_blocked", "err_botcheck", "err_cookies_broken"}:
+                      "err_botcheck"}:
             await message.reply(t(reason))
             return "fail", source
         if (await registry.run("cobalt_secondary", EngineRequest(bot, message, dl_url, strict=False))).delivered:

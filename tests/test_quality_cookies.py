@@ -364,3 +364,39 @@ class TestInstagramSessionRefused(unittest.IsolatedAsyncioTestCase):
                 None, SimpleNamespace(reply=AsyncMock()), REEL, [720, 480, 360], False)
         self.assertEqual(status, "fail")
         self.assertEqual(download.await_count, 1)
+
+
+class TestAnonymousRetry(unittest.IsolatedAsyncioTestCase):
+    """A refused Instagram session must not block a public post."""
+
+    async def asyncSetUp(self):
+        self.bot = load_bot()
+        Path(self.bot.COOKIES_FILE).write_text(IG + "\n", encoding="utf-8")
+
+    async def test_photo_lookup_retries_without_cookies(self):
+        seen = []
+
+        async def capture(args, timeout):
+            seen.append("--cookies" in args)
+            if "--cookies" in args:
+                raise RuntimeError("Failed to parse JSON")
+            return b'{"thumbnails": [{"url": "https://cdn/x.jpg", "width": 1, "height": 1}]}', b""
+
+        with patch.object(self.bot, "capture_process", side_effect=capture):
+            photos = await self.bot.ytdlp_photos("https://www.instagram.com/p/DemoTYbIPI1/")
+        self.assertEqual(photos, ["https://cdn/x.jpg"])
+        self.assertEqual(seen, [True, False])
+
+    async def test_video_retries_without_cookies_after_ig_refusal(self):
+        used = []
+
+        async def download(url, height, fmt=None, info=None):
+            used.append("--cookies" in self.bot._with_auth([], url))
+            if used[-1]:
+                self.bot.note_failure(TestInstagramSessionRefused.TEXT)
+            return None, "x"
+
+        with patch.object(self.bot, "ytdlp_download", side_effect=download):
+            await self.bot.try_ytdlp_send(None, SimpleNamespace(reply=AsyncMock()), REEL,
+                                          [720], False)
+        self.assertEqual(used, [True, False])

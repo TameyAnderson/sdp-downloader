@@ -110,6 +110,11 @@ class Dependencies:
 # The last Cobalt error code inside this job, so a dead Cobalt is not retried.
 # Останній код помилки Cobalt у цій джобі — щоб не повторювати мертвий Cobalt.
 _COBALT_CODE = contextvars.ContextVar("cobalt_code", default="")
+# Set for one retry when a site refused the session from the cookies file:
+# a public post often comes through anonymously while the login is dead.
+# Ставиться на один повтор, коли сайт не прийняв сесію з cookies: публічний
+# пост часто проходить анонімно, поки логін мертвий.
+_ANON = contextvars.ContextVar("sdp_anon", default=False)
 
 COBALT_QUALITIES = (4320, 2160, 1440, 1080, 720, 480, 360, 240, 144)
 
@@ -263,7 +268,7 @@ class Downloaders:
         # Порожній чи битий файл валив yt-dlp на КОЖНОМУ посиланні, а
         # прострочені cookies гірші за відсутні: сайт віддає сторінку
         # «розлогінено» там, де анонімний запит спрацював би.
-        if self.deps.get_COOKIES_FILE() and self.deps.cookies_for(url):
+        if self.deps.get_COOKIES_FILE() and not _ANON.get() and self.deps.cookies_for(url):
             args += ["--cookies", self.deps.get_COOKIES_FILE()]
         if self.deps.get_PROXY():
             args += ["--proxy", self.deps.get_PROXY()]
@@ -1014,9 +1019,23 @@ class Downloaders:
             out, _ = await self.deps.capture_process(args, timeout=60)
             data = json.loads((out or b"{}").decode("utf-8", "ignore") or "{}")
         except Exception:
+            data = None
+        photos = photos_from_dump(data)[: self.deps.tunable("playlist_max")] if data else []
+        if not photos and not _ANON.get() and self.deps.get_COOKIES_FILE() \
+                and self.deps.cookies_for(url):
+            # A dead Instagram session fails even a public photo post
+            # ("Failed to parse JSON"); anonymously the same post reads fine.
+            # Мертва сесія Instagram валить навіть публічний фото-пост;
+            # анонімно той самий пост читається нормально.
+            self.deps.get_logger().info("photo lookup without cookies: %s", url)
+            token = _ANON.set(True)
+            try:
+                return await self.ytdlp_photos(url)
+            finally:
+                _ANON.reset(token)
+        if not photos:
             self.deps.get_logger().info("photo lookup failed: %s", url)
-            return []
-        return photos_from_dump(data)[: self.deps.tunable("playlist_max")]
+        return photos
 
     async def fetch_title(self, url):
         """Ask yt-dlp for the title only (no download). Returns None on failure."""
@@ -1199,6 +1218,30 @@ class Downloaders:
         return await self.deps.send_media(bot, message, items, "tikwm")
 
     async def try_ytdlp_send(self, bot, message, dl_url, ladder, prefer_merge, allow_silent=True):
+        """One pass with the cookies file; if Instagram refused that session,
+        one more pass without it (see _ANON)."""
+        result = await self._try_ytdlp_send_once(
+            bot, message, dl_url, ladder, prefer_merge, allow_silent)
+        if result[0] == "fail" and self._retry_anonymously(dl_url):
+            token = _ANON.set(True)
+            try:
+                self.deps.get__FAIL_REASON().set(None)
+                result = await self._try_ytdlp_send_once(
+                    bot, message, dl_url, ladder, prefer_merge, allow_silent)
+            finally:
+                _ANON.reset(token)
+        return result
+
+    def _retry_anonymously(self, url):
+        if _ANON.get() or self.deps.get__FAIL_REASON().get() != "err_ig_blocked":
+            return False
+        if not (self.deps.get_COOKIES_FILE() and self.deps.cookies_for(url)):
+            return False
+        self.deps.get_logger().info("Session refused, trying without cookies: %s", url)
+        return True
+
+    async def _try_ytdlp_send_once(self, bot, message, dl_url, ladder, prefer_merge,
+                                   allow_silent=True):
         """
         Download a video, VERIFY it plays (video+audio, not corrupt), and send it.
         Re-downloads (lower quality) if the file is broken or too big — better
