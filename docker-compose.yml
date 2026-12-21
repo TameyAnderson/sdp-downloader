@@ -266,7 +266,11 @@ services:
   # Локальний Telegram Bot API — знімає ліміт 50 МБ (до 2 ГБ). ОПЦІЙНИЙ:
   # вмикається профілем bigfiles (COMPOSE_PROFILES=bigfiles) + api_id/api_hash.
   telegram-bot-api:
-    image: aiogram/telegram-bot-api:latest
+    # Pinned to Bot API 10.5: aiogram 3.34 calls getMe in a form an older
+    # server does not answer, and a cached :latest may be months old.
+    # Зафіксовано на Bot API 10.5: aiogram 3.34 викликає getMe у формі, на яку
+    # старіший сервер не відповідає, а закешований :latest може бути старим.
+    image: ${TGAPI_IMAGE:-aiogram/telegram-bot-api:10.5}
     container_name: telegram-bot-api
     restart: unless-stopped
     profiles: ["bigfiles"]
